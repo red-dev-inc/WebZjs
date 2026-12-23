@@ -47,7 +47,7 @@
 
 use std::str::FromStr;
 use webzjs_common::{Network, PcztSummary};
-use webzjs_keys::{pczt_describe_inner, pczt_validate_inner};
+use webzjs_keys::{pczt_describe_inner, pczt_sign_inner, pczt_validate_inner};
 use zcash_keys::address::UnifiedAddress;
 use zcash_keys::encoding::AddressCodec;
 use zcash_transparent::address::TransparentAddress;
@@ -87,7 +87,7 @@ fn attacker_addr() -> String {
         .expect("UFVK has an Orchard key")
         .clone();
     let addr = ofvk.address_at(0u32, orchard::keys::Scope::External);
-    UnifiedAddress::from_receivers(Some(addr), None, None)
+    UnifiedAddress::from_receivers(Some(addr), None, None, None, None)
         .expect("orchard-only UA")
         .encode(&network)
 }
@@ -295,6 +295,267 @@ fn unprovable_output_is_refused() {
     verdict("an output the Snap cannot PROVE is REJECTED (never shown as if attested)");
 }
 
+/// A genuine 0-value output must not be false-rejected.
+#[test]
+fn honest_zero_value_output_is_accepted() {
+    case(
+        "honest_zero_value_output_is_accepted",
+        "a well-formed PCZT that carries a genuine 0-value output beside a real payment",
+    );
+    let ufvk = our_ufvk();
+    let result = pczt_validate_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("honest_zero_value_output"),
+        &ufvk,
+    );
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "verifying value-0 outputs must not false-reject genuine zero-value/padding outputs"
+    );
+    verdict("a genuine zero-value output is ACCEPTED (no false reject)");
+}
+
+/// The "hidden output": a value-0 output whose signed commitment is for a nonzero note is now refused.
+#[test]
+fn hidden_zero_value_output_is_refused() {
+    case(
+        "hidden_zero_value_output_is_refused",
+        "a 0-value output whose signed note commitment cannot be reproduced (the hidden-output trick)",
+    );
+    let ufvk = our_ufvk();
+    let result = pczt_validate_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("hidden_zero_value_output"),
+        &ufvk,
+    );
+    narrate_validate(&result);
+    let err = result.expect_err("a value-0 output that fails its commitment check must be refused");
+    assert!(
+        err.to_string().contains("hidden output"),
+        "must be refused specifically via the value-0 commitment check, got: {err}"
+    );
+    verdict("a value-0 output is no longer skipped — it is commitment-checked and REFUSED");
+}
+
+/// Minimal executor: `pczt_sign_inner` is `async` but never `.await`s, so one poll completes it (the `Pending` arm panics if that ever changes).
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    const VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |_| RawWaker::new(std::ptr::null(), &VTABLE),
+        |_| {},
+        |_| {},
+        |_| {},
+    );
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(v) => v,
+        Poll::Pending => {
+            panic!("pczt_sign_inner unexpectedly awaited; this poller does not drive I/O")
+        }
+    }
+}
+
+fn our_usk() -> zcash_keys::keys::UnifiedSpendingKey {
+    zcash_keys::keys::UnifiedSpendingKey::from_seed(
+        &Network::TestNetwork,
+        TEST_SEED,
+        zip32::AccountId::try_from(0).unwrap(),
+    )
+    .expect("derive USK from TEST_SEED")
+}
+
+fn our_seed_fp() -> zip32::fingerprint::SeedFingerprint {
+    zip32::fingerprint::SeedFingerprint::from_seed(TEST_SEED).expect("seed fingerprint")
+}
+
+/// `pczt_sign` is gated on the validator, so a caller skipping `pczt_validate` still can't sign a hidden output.
+#[test]
+fn sign_refuses_a_pczt_that_fails_validation() {
+    case(
+        "sign_refuses_a_pczt_that_fails_validation",
+        "the signer is called directly (no prior pczt_validate) on a hidden-output PCZT",
+    );
+    let result = block_on(pczt_sign_inner(
+        Network::TestNetwork,
+        load_pczt("hidden_zero_value_output"),
+        our_usk(),
+        our_seed_fp(),
+    ));
+    let err = result.expect_err("pczt_sign must refuse a PCZT that fails validation");
+    line(&format!("sign → REJECTED: {err}"));
+    assert!(
+        err.to_string().contains("hidden output"),
+        "sign must refuse via the trusted validator, got: {err}"
+    );
+    verdict("signing is structurally gated on validation — it cannot sign a hidden output");
+}
+
+/// The validation gate must not break honest signing.
+#[test]
+fn sign_accepts_an_honest_pczt() {
+    case(
+        "sign_accepts_an_honest_pczt",
+        "the signer is called on a well-formed honest PCZT",
+    );
+    block_on(pczt_sign_inner(
+        Network::TestNetwork,
+        load_pczt("honest_bridge_deposit"),
+        our_usk(),
+        our_seed_fp(),
+    ))
+    .expect("the validation gate must not reject an honest PCZT");
+    verdict("an honest PCZT still signs — the gate adds no false reject");
+}
+
+/// Sapling coverage: a 1-recipient payment is padded to a genuine value-0 dummy output, which must not be false-rejected.
+#[test]
+fn honest_sapling_sweep_is_accepted() {
+    case(
+        "honest_sapling_sweep_is_accepted",
+        "a 1-recipient Sapling payment (builder-padded to a value-0 dummy output)",
+    );
+    let ufvk = our_ufvk();
+    let result = pczt_validate_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("sapling_sweep"),
+        &ufvk,
+    );
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "a genuine Sapling value-0 padding output must not be false-rejected"
+    );
+    verdict("a builder-padded Sapling value-0 output is ACCEPTED (no false reject)");
+}
+
+/// The sign gate must not break Sapling signing (also exercises the PGK-attach path).
+#[test]
+fn sign_accepts_a_sapling_pczt() {
+    case(
+        "sign_accepts_a_sapling_pczt",
+        "the signer is called on an honest Sapling PCZT (gate + PGK-attach path)",
+    );
+    block_on(pczt_sign_inner(
+        Network::TestNetwork,
+        load_pczt("sapling_change"),
+        our_usk(),
+        our_seed_fp(),
+    ))
+    .expect("the validation gate must not reject an honest Sapling PCZT");
+    verdict("an honest Sapling PCZT still signs — the gate + PGK path is intact");
+}
+
+/// A Sapling change note is spent from the internal scope, which uses a different nullifier
+/// key. describe must attribute it as ours (not foreign) so validate accepts the spend.
+#[test]
+fn sapling_internal_change_note_is_spendable() {
+    case(
+        "sapling_internal_change_note_is_spendable",
+        "spend our INTERNAL (change) Sapling note → pay the bridge",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("sapling_internal_spend");
+    line("fixture: sapling_internal_spend.pczt (spend our internal change note 100k → bridge 90k)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed on an internal-note spend");
+    narrate_describe(&summary);
+
+    // The internal change note is attributed as our input, not a foreign spend.
+    assert_eq!(
+        summary.total_in, 100_000,
+        "the internal change note must count as our spend"
+    );
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "spending our own internal change note must validate, not be refused as foreign"
+    );
+
+    // The signer collects this spend (its stamped derivation marks it ours) and attaches the
+    // internal proof-generation key — the one fixture that actually drives sign_sapling.
+    block_on(pczt_sign_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("sapling_internal_spend"),
+        our_usk(),
+        our_seed_fp(),
+    ))
+    .expect("signing our own internal change note must succeed");
+    verdict("internal (change) Sapling note recognised as ours, validated, and signed");
+}
+
+/// A payment whose `user_address` is absent cannot be shown as a verified recipient → refuse.
+#[test]
+fn recipient_missing_is_refused() {
+    case(
+        "recipient_missing_is_refused",
+        "an external payment whose user_address field was stripped",
+    );
+    let result = pczt_validate_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("recipient_missing"),
+        &our_ufvk(),
+    );
+    narrate_validate(&result);
+    let err = result.expect_err("a payment with no verifiable recipient must be refused");
+    assert!(
+        err.to_string().contains("recipient"),
+        "must be refused for an unverifiable recipient, got: {err}"
+    );
+    verdict("a payment with no user_address to verify is REFUSED");
+}
+
+/// A payment whose `user_address` names a different address than it actually pays → refuse.
+#[test]
+fn recipient_mismatch_is_refused() {
+    case(
+        "recipient_mismatch_is_refused",
+        "an external output whose user_address does not pay the output's real receiver",
+    );
+    let result = pczt_validate_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("recipient_mismatch"),
+        &our_ufvk(),
+    );
+    narrate_validate(&result);
+    let err = result.expect_err("a user_address that doesn't pay the recipient must be refused");
+    assert!(
+        err.to_string().contains("recipient"),
+        "must be refused for an unverifiable recipient, got: {err}"
+    );
+    verdict("a user_address bound to the wrong receiver is REFUSED");
+}
+
+/// An honest payment surfaces its verified `user_address` on the summary for the dialog.
+#[test]
+fn honest_payment_recipient_is_surfaced() {
+    case(
+        "honest_payment_recipient_is_surfaced",
+        "an honest external payment carries a verified user_address for the Pays line",
+    );
+    let summary = pczt_describe_inner(
+        Network::from_str("test").unwrap(),
+        load_pczt("honest_bridge_deposit"),
+        &our_ufvk(),
+    )
+    .expect("describe an honest PCZT");
+    let payment = summary
+        .outputs
+        .iter()
+        .find(|o| !o.is_change)
+        .expect("a payment output");
+    assert!(
+        payment.user_address.is_some(),
+        "the payment output must carry a verified user_address to display"
+    );
+    verdict("the verified recipient address is surfaced for the dialog to show");
+}
+
 /// The bridge's Orchard address, encoded as `pczt_describe_inner` encodes a
 /// recovered Orchard/Ironwood recipient (a UA with only an Orchard receiver —
 /// Ironwood reuses the Orchard UA receiver).
@@ -305,7 +566,7 @@ fn bridge_orchard_addr() -> String {
         .expect("UFVK has an Orchard key")
         .clone();
     let addr = ofvk.address_at(0u32, orchard::keys::Scope::External);
-    UnifiedAddress::from_receivers(Some(addr), None, None)
+    UnifiedAddress::from_receivers(Some(addr), None, None, None, None)
         .expect("orchard-only UA")
         .encode(&network)
 }
@@ -376,22 +637,20 @@ fn ironwood_payment_is_described_and_accepted() {
     verdict("Ironwood output is described + verified; migration to a FOREIGN address flagged (to_self=false)");
 }
 
-/// NU6.3 Path-A self-migration: the whole balance moves into a single Ironwood
-/// output paying our OWN address. `describe` must recognise a clean Path-A
-/// migration (`to_self = true`, `is_clean_path_a = true`) for the migrated amount,
-/// and the balanced transaction must validate.
+/// A real Orchard→Ironwood migration whose Ironwood output pays an ATTACKER, not us.
+/// `describe` must flag `to_self = false` even though the single-output form looks clean.
 #[test]
-fn self_migration_is_recognized() {
+fn migration_to_foreign_is_flagged() {
     case(
-        "self_migration_is_recognized",
-        "NU6.3 Path-A: move funds into Ironwood paying our OWN address (a self-migration)",
+        "migration_to_foreign_is_flagged",
+        "NU6.3 Path-A shape, but the Ironwood output pays an attacker — not a self-migration",
     );
     let ufvk = our_ufvk();
-    let pczt = load_pczt("self_migrate_ironwood");
-    line("fixture: self_migrate_ironwood.pczt (Ironwood output → our own address, fee 10k)");
+    let pczt = load_pczt("migration_to_foreign");
+    line("fixture: migration_to_foreign.pczt (Orchard spend 100k → Ironwood 90k to ATTACKER)");
 
     let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
-        .expect("describe must succeed on a self-migration PCZT");
+        .expect("describe must succeed on a cross-pool migration PCZT");
     narrate_describe(&summary);
 
     let migration = summary
@@ -403,20 +662,17 @@ fn self_migration_is_recognized() {
         "migrated amount = Ironwood output value"
     );
     assert!(
-        migration.to_self,
-        "migrating to our own address must be flagged as a self-migration"
+        !migration.to_self,
+        "an Ironwood output to a foreign address must NOT be flagged as a self-migration"
     );
+    // The Ironwood output is not ours, so the dialog shows the "does NOT migrate to your
+    // own wallet" hard warning rather than the clean-self path.
+    let out = &summary.outputs[0];
     assert!(
-        migration.is_clean_path_a,
-        "one Ironwood output, no third-party outputs = a clean Path-A migration"
+        !out.is_ours,
+        "the migration output must be attributed to a foreign address"
     );
-    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
-    narrate_validate(&result);
-    assert!(
-        result.is_ok(),
-        "a balanced self-migration under our key must validate"
-    );
-    verdict("recognised as a clean Path-A SELF-migration (to_self=true, clean_path_a=true)");
+    verdict("a migration to a foreign address is flagged to_self=false (hard dialog warning)");
 }
 
 /// NU6.3 Path-A **turnstile** migration — the real cross-pool shape: an Orchard
@@ -482,6 +738,24 @@ fn turnstile_migration_end_to_end() {
         "a well-formed turnstile migration under our key must validate"
     );
     verdict("full Orchard→Ironwood migration: in/out/fee correct, self-migration, ACCEPTED");
+}
+
+/// The sign gate must accept a well-formed migration: `pczt_sign_inner` signs the Orchard
+/// spend and the Ironwood output together — the migration signing path, previously untested.
+#[test]
+fn sign_accepts_a_turnstile_migration() {
+    case(
+        "sign_accepts_a_turnstile_migration",
+        "the signer is called on a well-formed Orchard→Ironwood self-migration",
+    );
+    block_on(pczt_sign_inner(
+        Network::TestNetwork,
+        load_pczt("turnstile_migration"),
+        our_usk(),
+        our_seed_fp(),
+    ))
+    .expect("the validation gate must not reject a well-formed migration");
+    verdict("a clean turnstile migration signs — sign_orchard + sign_ironwood exercised");
 }
 
 /// The bridge's transparent address (external/0), encoded exactly as
@@ -597,4 +871,306 @@ fn sapling_change_is_detected() {
         "a balanced Sapling spend under our key must validate"
     );
     verdict("change (internal scope) is told apart from the external payment; ACCEPTED");
+}
+
+/// A change-only consolidation with its `user_address` stripped must still validate
+/// via the scope (is_ours) exemption — guarding that exemption against regressing.
+#[test]
+fn honest_change_only_is_accepted() {
+    case(
+        "honest_change_only_is_accepted",
+        "a consolidation with a single change output and no user_address",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("honest_change_only");
+    line("fixture: honest_change_only.pczt (spend 100k → internal change 90k, fee 10k, no user_address)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    let change = summary
+        .outputs
+        .iter()
+        .find(|o| o.is_change)
+        .expect("a change output");
+    assert!(
+        change.user_address.is_none(),
+        "an exempted change output must never surface a user_address to display"
+    );
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "change recognised by internal scope needs no user_address and must validate"
+    );
+    verdict("change is exempted by internal scope, not by a present user_address; ACCEPTED");
+}
+
+/// A payment to our own external address (is_ours) is exempt, so `describe` must
+/// suppress its `user_address` rather than surface it, and it must still validate.
+#[test]
+fn external_self_send_suppresses_user_address() {
+    case(
+        "external_self_send_suppresses_user_address",
+        "a payment to our own external address carrying a user_address",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("self_send_external");
+    line("fixture: self_send_external.pczt (spend 100k → our own external addr 90k, fee 10k)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    let out = summary
+        .outputs
+        .iter()
+        .find(|o| o.is_ours && !o.is_change)
+        .expect("an external self-send output");
+    assert!(
+        out.user_address.is_none(),
+        "an exempt (is_ours) output must never surface a possibly-unverified user_address"
+    );
+    assert!(
+        out.verified,
+        "the self-send output is bound to the signed cmx"
+    );
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "an external self-send under our own key must validate"
+    );
+    verdict("an is_ours output is exempt and surfaces no unverified address; ACCEPTED");
+}
+
+/// A commitment-bound output whose `enc_ciphertext` was corrupted must be refused: the dialog
+/// would show it `verified`, yet the recipient could never discover the payment. (Issue D.)
+#[test]
+fn tampered_ciphertext_is_refused() {
+    case(
+        "tampered_ciphertext_is_refused",
+        "an output with a valid note commitment but a corrupted ciphertext the recipient can't decrypt",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("tampered_ciphertext");
+    line(
+        "fixture: tampered_ciphertext.pczt (honest payment, enc_ciphertext flipped after building)",
+    );
+
+    // The commitment still binds the displayed output, so Layer A alone would show it verified.
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe still succeeds");
+    narrate_describe(&summary);
+    assert!(
+        summary.outputs.iter().any(|o| o.verified),
+        "the note commitment is intact, so the output is still commitment-bound"
+    );
+
+    // ...but the ciphertext cannot be recovered, so Layer B refuses to sign.
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    let err = result.expect_err("a tampered ciphertext must be refused");
+    assert!(
+        format!("{err:?}").contains("ciphertext"),
+        "refusal must cite the unverifiable ciphertext, got: {err:?}"
+    );
+    verdict("a commitment-bound but undiscoverable output is REJECTED (recipient-safety gate)");
+}
+
+/// An honest payment carrying a text memo must surface that memo in the trusted display. (Issue D.)
+#[test]
+fn payment_memo_is_surfaced() {
+    case(
+        "payment_memo_is_surfaced",
+        "a real payment with a memo — the dialog must show the memo, not drop it",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("honest_memo");
+    line("fixture: honest_memo.pczt (pay bridge 90k with memo \"Payment for invoice 42\")");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt, &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    let paid = summary
+        .outputs
+        .iter()
+        .find(|o| o.value == 90_000)
+        .expect("the payment output");
+    assert_eq!(
+        paid.memo.as_deref(),
+        Some("Payment for invoice 42"),
+        "the recovered memo must be surfaced for the dialog"
+    );
+    verdict("the payment memo is RECOVERED and surfaced for the user to see before approving");
+}
+
+/// Exactly what `OvkPolicy::Sender` produces: an external payment (external OVK) plus change with
+/// NO OVK (its out_ciphertext is random). The ciphertext gate must accept both — the payment via
+/// OVK recovery, the change via IVK trial-decryption. Guards against refusing real sends. (Issue D.)
+#[test]
+fn realistic_sender_policy_send_is_accepted() {
+    case(
+        "realistic_sender_policy_send_is_accepted",
+        "a production-shaped send: external payment + change carrying no recoverable OVK",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("realistic_send");
+    line("fixture: realistic_send.pczt (pay bridge 50k w/ external OVK + 40k change w/ NO OVK)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    assert!(
+        summary.outputs.iter().any(|o| o.is_change),
+        "the change output must be present"
+    );
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "change built with no OVK (as Sender produces) must still validate via IVK decryption"
+    );
+    verdict("a real Sender-policy send (change has no OVK) is ACCEPTED via the IVK path");
+}
+
+/// The audit's actual repro: a change output (no OVK, as Sender produces) with a corrupted
+/// enc_ciphertext. cmx verifies, but IVK trial-decryption fails, so the gate refuses — the user's
+/// own change must not be made silently undiscoverable. Proves the IVK path validates, not merely
+/// accepts. (Issue D.)
+#[test]
+fn tampered_change_is_refused() {
+    case(
+        "tampered_change_is_refused",
+        "our own change output with a valid commitment but a corrupted ciphertext we can't decrypt",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("tampered_change");
+    line("fixture: tampered_change.pczt (change w/ no OVK, enc_ciphertext flipped after building)");
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    let err = result.expect_err("a tampered change ciphertext must be refused");
+    assert!(
+        format!("{err:?}").contains("ciphertext"),
+        "refusal must cite the unverifiable ciphertext, got: {err:?}"
+    );
+    verdict("a tampered own-change output is REJECTED via the IVK path (not silently signed)");
+}
+
+/// A memo with embedded newlines (an attempt to forge extra dialog lines) must be flattened to a
+/// single line before display. (Issue D hardening.)
+#[test]
+fn memo_control_chars_are_sanitized() {
+    case(
+        "memo_control_chars_are_sanitized",
+        "a payment memo embeds newlines to mimic the dialog's own trusted lines",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("spoof_memo");
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt, &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    let paid = summary
+        .outputs
+        .iter()
+        .find(|o| o.value == 90_000)
+        .expect("the payment output");
+    let memo = paid.memo.as_deref().expect("memo present");
+    assert!(
+        !memo.contains('\n') && !memo.contains('\r'),
+        "newlines must be folded so the memo cannot forge dialog lines, got: {memo:?}"
+    );
+    assert!(
+        memo.contains("Pay bridge") && memo.contains("attacker"),
+        "the (now single-line) text is preserved: {memo:?}"
+    );
+    verdict("a newline-laden memo is flattened to one line; no forged dialog rows");
+}
+
+/// A zero expiry never expires: a signed copy could be withheld and broadcast later, so refuse.
+#[test]
+fn expiry_disabled_is_refused() {
+    case(
+        "expiry_disabled_is_refused",
+        "a payment with expiry height 0 — the signed tx would never expire",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("expiry_disabled");
+    line("fixture: expiry_disabled.pczt (honest payment, expiry_height = 0)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    assert_eq!(
+        summary.expiry_height, 0,
+        "the summary must surface the disabled expiry"
+    );
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    let err = result.expect_err("a zero expiry height must be refused");
+    assert!(
+        format!("{err:?}").contains("expiry"),
+        "refusal must cite the disabled expiry, got: {err:?}"
+    );
+    verdict("a never-expiring transaction is REJECTED (bounded-lifetime gate)");
+}
+
+/// A nonzero lock time could delay the tx; webzjs never sets one, so refuse.
+#[test]
+fn future_lock_time_is_refused() {
+    case(
+        "future_lock_time_is_refused",
+        "a payment carrying a nonzero lock time — webzjs never builds one",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("future_lock_time");
+    line("fixture: future_lock_time.pczt (honest payment, lock_time = 500_000)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    assert_eq!(
+        summary.lock_time, 500_000,
+        "the lock time must be computed in-core and surfaced"
+    );
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    let err = result.expect_err("a nonzero lock time must be refused");
+    assert!(
+        format!("{err:?}").contains("lock time"),
+        "refusal must cite the lock time, got: {err:?}"
+    );
+    verdict("a lock-timed transaction is REJECTED (bounded-lifetime gate)");
+}
+
+/// A real send carries a nonzero expiry and no lock time, and must still pass the gate.
+#[test]
+fn honest_send_has_bounded_lifetime() {
+    case(
+        "honest_send_has_bounded_lifetime",
+        "a real send must carry a nonzero expiry and zero lock time, and still validate",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("honest_bridge_deposit");
+    line("fixture: honest_bridge_deposit.pczt (pay bridge 50k + 40k change)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    assert!(
+        summary.expiry_height != 0,
+        "an honest send must carry a bounded (nonzero) expiry"
+    );
+    assert_eq!(summary.lock_time, 0, "an honest send sets no lock time");
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    assert!(
+        result.is_ok(),
+        "the lifetime gate must accept a normal bounded send"
+    );
+    verdict("a normal send (bounded expiry, no lock time) is ACCEPTED");
 }

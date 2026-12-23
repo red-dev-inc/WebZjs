@@ -8,6 +8,7 @@ use tonic::{
     codegen::{Body, Bytes, StdError},
 };
 
+use crate::chain_params::{change_pool_at, orchard_circuit_version, WalletClock};
 use crate::error::Error;
 use crate::BlockRange;
 use webzjs_common::Network;
@@ -26,15 +27,17 @@ use std::sync::Arc;
 use subtle::ConditionallySelectable;
 use tokio::sync::RwLock;
 use zcash_address::ZcashAddress;
-use zcash_client_backend::data_api::wallet::input_selection::SpendPolicy;
+use zcash_client_backend::data_api::wallet::input_selection::{LockedInputPolicy, SpendPolicy};
 use zcash_client_backend::data_api::wallet::{
     create_pczt_from_proposal, create_proposed_transactions,
     extract_and_store_transaction_from_pczt, input_selection::GreedyInputSelector,
-    propose_shielding, propose_transfer, ConfirmationsPolicy, SpendingKeys,
+    propose_send_max_transfer, propose_shielding, propose_transfer, ConfirmationsPolicy,
+    SpendingKeys,
 };
 use zcash_client_backend::data_api::CoinbaseFilter;
 use zcash_client_backend::data_api::{
-    Account, AccountBirthday, AccountPurpose, InputSource, WalletRead, WalletSummary, WalletWrite,
+    Account, AccountBirthday, AccountPurpose, InputSource, MaxSpendMode, WalletRead, WalletSummary,
+    WalletWrite,
 };
 use zcash_client_backend::data_api::{WalletCommitmentTrees, Zip32Derivation};
 use zcash_client_backend::fees::standard::MultiOutputChangeStrategy;
@@ -47,16 +50,17 @@ use zcash_client_backend::wallet::OvkPolicy;
 use zcash_client_backend::zip321::{Payment, TransactionRequest};
 use zcash_client_memory::{MemBlockCache, MemoryWalletDb};
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
+use zcash_primitives::transaction::builder::BundlePadding;
 use zcash_primitives::transaction::fees::FeeRule;
 use zcash_primitives::transaction::TxId;
 use zcash_proofs::prover::LocalTxProver;
-use zcash_protocol::ShieldedProtocol;
 
 use zcash_client_backend::sync::run;
 
-use zcash_protocol::consensus::BranchId;
 use zcash_protocol::consensus::Parameters;
+use zcash_protocol::consensus::{BlockHeight, BranchId};
 use zcash_protocol::value::Zatoshis;
+use zcash_protocol::ShieldedPool;
 use zip32;
 use zip32::fingerprint::SeedFingerprint;
 
@@ -85,6 +89,28 @@ const SHIELDING_THRESHOLD: Zatoshis = Zatoshis::const_from_u64(100000);
 ///
 /// TODO
 ///
+/// Outcome of a store-and-broadcast. Broadcast can fail after the network accepted the tx, so
+/// the txid is returned either way and the caller rebroadcasts it rather than building a new tx.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PcztSendOutcome {
+    /// The tx was stored and the server accepted the broadcast.
+    Sent { txid: String },
+    /// The tx was stored but the broadcast failed; it may still be on-chain.
+    BroadcastFailed {
+        txid: String,
+        code: i32,
+        reason: String,
+    },
+}
+
+/// When rebroadcasting our own stored tx, a rejection mentioning "already"/"duplicate" means the
+/// network already has (or mined) it — success, not failure. Only valid on rebroadcast, not first send.
+fn tx_already_known(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("already") || r.contains("duplicate")
+}
+
 pub struct Wallet<W, T> {
     /// Internal database used to maintain wallet data (e.g. accounts, transactions, cached blocks)
     pub(crate) db: Arc<RwLock<W>>,
@@ -301,6 +327,16 @@ where
             .get_wallet_summary(self.min_confirmations)?)
     }
 
+    /// Returns the pool that change goes to in a transaction mined next, chosen from the network
+    /// upgrade in force at that height (Ironwood since NU6.3).
+    async fn change_pool(&self) -> Result<ShieldedPool, Error> {
+        let tip = self.db.read().await.chain_height()?.ok_or_else(|| {
+            Error::Generic("Wallet has not been synced yet. Please sync first.".to_string())
+        })?;
+        let target_height: BlockHeight = tip + 1;
+        Ok(change_pool_at(&self.network, target_height))
+    }
+
     ///
     /// Create a transaction proposal to send funds from the wallet to a given address
     ///
@@ -312,10 +348,11 @@ where
     ) -> Result<Proposal<StandardFeeRule, NoteRef>, Error> {
         let input_selector = GreedyInputSelector::new();
 
+        let change_pool = self.change_pool().await?;
         let change_strategy = MultiOutputChangeStrategy::new(
             StandardFeeRule::Zip317,
             None,
-            ShieldedProtocol::Orchard,
+            change_pool,
             DustOutputPolicy::default(),
             SplitPolicy::with_min_output_value(
                 NonZeroUsize::new(self.target_note_count)
@@ -350,6 +387,8 @@ where
             // spend policy preserves prior behaviour; `None` lets the builder pick
             // the tx version for the target height (v6 post-NU6.3 activation).
             &SpendPolicy::default(),
+            // client_backend 0.25 added optional input locking; no locks are held across calls.
+            None,
             None,
         )
         .map_err(|_e| Error::Generic("something bad happened when calling propose transfer. Possibly insufficient balance..".to_string()))?;
@@ -380,6 +419,8 @@ where
         >(
             &mut *db,
             &self.network,
+            &WalletClock,
+            &mut rand10::rng(),
             &prover,
             &prover,
             &SpendingKeys::from_unified_spending_key(usk.clone()),
@@ -496,10 +537,11 @@ where
             ));
         }
 
+        let change_pool = self.change_pool().await?;
         let change_strategy = MultiOutputChangeStrategy::new(
             StandardFeeRule::Zip317,
             None,
-            ShieldedProtocol::Orchard,
+            change_pool,
             DustOutputPolicy::default(),
             SplitPolicy::with_min_output_value(
                 NonZeroUsize::new(self.target_note_count)
@@ -556,6 +598,7 @@ where
             account_id,
             self.min_confirmations, // librustzcash operates under the assumption of zero or one conf being the same but that could change.
             CoinbaseFilter::AllTransparentOutputs, // shield all transparent outputs (preserves pre-0.23 behavior, before this filter existed)
+            None,                                  // no input locking
         )
         .map_err(|e| {
             tracing::error!("pczt_shield: propose_shielding failed: {:?}", e);
@@ -574,13 +617,15 @@ where
         >(
             &mut *db,
             &self.network,
+            &WalletClock,
+            &mut rand10::rng(),
             account_id,
             OvkPolicy::Sender,
             &proposal,
-            // client_backend 0.24: explicit expiry height (None = builder default)
-            // and the Orchard-pool bundle type for the created PCZT.
+            // Explicit expiry height (None = builder default) and the padding of the
+            // Orchard-family bundles of the created PCZT.
             None,
-            orchard::builder::BundleType::DEFAULT,
+            BundlePadding::DEFAULT,
         )
         .map_err(|e| {
             tracing::error!("pczt_shield: create_pczt_from_proposal failed: {:?}", e);
@@ -629,10 +674,11 @@ where
         }
 
         // Create the PCZT.
+        let change_pool = self.change_pool().await?;
         let change_strategy = MultiOutputChangeStrategy::new(
             StandardFeeRule::Zip317,
             None,
-            ShieldedProtocol::Orchard,
+            change_pool,
             DustOutputPolicy::default(),
             SplitPolicy::with_min_output_value(
                 NonZeroUsize::new(self.target_note_count)
@@ -656,6 +702,8 @@ where
             request,
             self.min_confirmations,
             &SpendPolicy::default(),
+            // client_backend 0.25 added optional input locking; no locks are held across calls.
+            None,
             None,
         )
             .map_err(|e| Error::Generic(format!("something bad happened when calling propose transfer. Possibly insufficient balance... {e:?}")))?;
@@ -670,18 +718,100 @@ where
         >(
             &mut *db,
             &self.network,
+            &WalletClock,
+            &mut rand10::rng(),
             account_id,
             OvkPolicy::Sender,
             &proposal,
-            // client_backend 0.24: explicit expiry height (None = builder default)
-            // and the Orchard-pool bundle type for the created PCZT.
+            // Explicit expiry height (None = builder default) and the padding of the
+            // Orchard-family bundles of the created PCZT.
             None,
-            orchard::builder::BundleType::DEFAULT,
+            BundlePadding::DEFAULT,
         )
         .map_err(|e| {
             tracing::error!("pczt_create: create_pczt_from_proposal failed: {:?}", e);
             Error::PcztCreate(format!("{e:?}"))
         })?;
+        Ok(pczt)
+    }
+
+    /// Sweep an account's entire spendable shielded balance (all pools) to `to_address`
+    /// with no change — the v1 → v2 migration. Transparent funds are not swept.
+    pub async fn pczt_sweep(
+        &self,
+        account_id: AccountId,
+        to_address: ZcashAddress,
+    ) -> Result<Pczt, Error> {
+        // Ensure the wallet is synced before building, to avoid expiry/anchor errors.
+        let mut client = self.client.clone();
+        let chain_tip: u32 = client
+            .get_latest_block(service::ChainSpec::default())
+            .await?
+            .into_inner()
+            .height
+            .try_into()
+            .expect("block heights must fit into u32");
+
+        let wallet_height = self.db.read().await.chain_height()?;
+        if let Some(wallet_height) = wallet_height {
+            let wallet_height_u32: u32 = wallet_height.into();
+            if chain_tip.saturating_sub(wallet_height_u32) > 10 {
+                drop(client);
+                self.sync().await?;
+            }
+        } else {
+            return Err(Error::Generic(
+                "Wallet has not been synced yet. Please sync before migrating.".to_string(),
+            ));
+        }
+
+        let spend_pools = [
+            ShieldedPool::Sapling,
+            ShieldedPool::Orchard,
+            ShieldedPool::Ironwood,
+        ];
+
+        let mut db = self.db.write().await;
+        let proposal = propose_send_max_transfer::<_, _, _, <W as WalletCommitmentTrees>::Error>(
+            &mut *db,
+            &self.network,
+            account_id,
+            &spend_pools,
+            &StandardFeeRule::Zip317,
+            to_address,
+            None,
+            // Fail rather than hand back a partial sweep that looks complete.
+            MaxSpendMode::Everything,
+            self.min_confirmations,
+            &LockedInputPolicy::Exclude,
+            None,
+        )
+        .map_err(|e| {
+            Error::Generic(format!(
+                "Could not build the migration sweep. Wait for sync to finish and shield any \
+                 transparent funds first, then retry. ({e:?})"
+            ))
+        })?;
+
+        let pczt = create_pczt_from_proposal::<
+            _,
+            _,
+            <MemoryWalletDb<Network> as InputSource>::Error,
+            _,
+            <StandardFeeRule as FeeRule>::Error,
+            _,
+        >(
+            &mut *db,
+            &self.network,
+            &WalletClock,
+            &mut rand10::rng(),
+            account_id,
+            OvkPolicy::Sender,
+            &proposal,
+            None,
+            BundlePadding::DEFAULT,
+        )
+        .map_err(|e| Error::PcztCreate(format!("{e:?}")))?;
         Ok(pczt)
     }
 
@@ -733,30 +863,47 @@ where
             pczt
         };
 
-        // orchard 0.15 (NU6.3) requires an explicit circuit version. Derive it from the
-        // PCZT's target consensus branch, mirroring zcash_primitives' transaction builder:
-        // Nu6_3 -> PostNu6_3 (the Ironwood-era circuit that enforces the disableCrossAddress
-        // constraint sealing the Orchard pool); everything current (Nu6_2) -> FixedPostNu6_2.
-        // The same version must build the verifying key when extracting the transaction below.
-        let orchard_circuit_version = match BranchId::try_from(*pczt.global().consensus_branch_id())
-        {
-            Ok(BranchId::Nu6_3) => orchard::circuit::OrchardCircuitVersion::PostNu6_3,
-            _ => orchard::circuit::OrchardCircuitVersion::FixedPostNu6_2,
-        };
+        let branch = BranchId::try_from(*pczt.global().consensus_branch_id()).map_err(|e| {
+            Error::PcztProve(format!("PCZT has an unknown consensus branch id: {e:?}"))
+        })?;
 
         let prover = LocalTxProver::bundled();
-        let pczt = Prover::new(pczt)
-            .create_orchard_proof(&orchard::circuit::ProvingKey::build(
-                orchard_circuit_version,
-            ))
-            .map_err(|e| Error::PcztProve(format!("Failed to create Orchard proof: {e:?}")))?
-            .create_sapling_proofs(&prover, &prover)
+        let mut proofs = Prover::new(pczt);
+        if proofs.requires_orchard_proof() || proofs.requires_ironwood_proof() {
+            // Orchard-family bundles need a circuit version (from the consensus branch).
+            // Computed lazily, so a transparent/Sapling-only PCZT never needs it.
+            let orchard_circuit_version = orchard_circuit_version(branch).ok_or_else(|| {
+                Error::PcztProve(format!(
+                    "Cannot create Orchard proofs for consensus branch {branch:?}"
+                ))
+            })?;
+            let proving_key = orchard::circuit::ProvingKey::build(orchard_circuit_version);
+            if proofs.requires_orchard_proof() {
+                proofs = proofs
+                    .create_orchard_proof(rand10::rng(), &proving_key)
+                    .map_err(|e| {
+                        Error::PcztProve(format!("Failed to create Orchard proof: {e:?}"))
+                    })?;
+            }
+            if proofs.requires_ironwood_proof() {
+                proofs = proofs
+                    .create_ironwood_proof(rand10::rng(), &proving_key)
+                    .map_err(|e| {
+                        Error::PcztProve(format!("Failed to create Ironwood proof: {e:?}"))
+                    })?;
+            }
+        }
+        let pczt = proofs
+            .create_sapling_proofs(rand10::rng(), &prover, &prover)
             .map_err(|e| Error::PcztProve(format!("Failed to create Sapling proofs: {e:?}")))?
             .finish();
         Ok(pczt)
     }
 
-    pub async fn pczt_send(&self, pczt: Pczt) -> Result<(), Error> {
+    /// Extracts, stores and broadcasts the transaction in `pczt`, returning its txid as
+    /// raw-byte hex (matching the transaction-history encoding) so callers can track when
+    /// it is mined — the migration flow waits for ≥1 confirmation before switching.
+    pub async fn pczt_send(&self, pczt: Pczt) -> Result<PcztSendOutcome, Error> {
         // Verify the wallet is sufficiently synced before sending
         // The network only accepts anchors within the last 100 blocks
         let mut client = self.client.clone();
@@ -799,16 +946,21 @@ where
         // Build the Orchard verifying key with the circuit version for this PCZT's target
         // branch (Nu6_3 -> PostNu6_3, else FixedPostNu6_2), matching how the proof was
         // created. See the proving-key derivation in the pczt_prove path.
-        let orchard_circuit_version = match BranchId::try_from(*pczt.global().consensus_branch_id())
-        {
-            Ok(BranchId::Nu6_3) => orchard::circuit::OrchardCircuitVersion::PostNu6_3,
-            _ => orchard::circuit::OrchardCircuitVersion::FixedPostNu6_2,
-        };
+        let branch = BranchId::try_from(*pczt.global().consensus_branch_id()).map_err(|e| {
+            Error::PcztSend(format!("PCZT has an unknown consensus branch id: {e:?}"))
+        })?;
+        let orchard_circuit_version = orchard_circuit_version(branch).ok_or_else(|| {
+            Error::PcztSend(format!(
+                "Cannot verify Orchard proofs for consensus branch {branch:?}"
+            ))
+        })?;
         let prover = LocalTxProver::bundled();
         let (spend_vk, output_vk) = prover.verifying_keys();
         let mut db = self.db.write().await;
         let txid = extract_and_store_transaction_from_pczt::<_, ()>(
             &mut *db,
+            &WalletClock,
+            &mut rand10::rng(),
             pczt,
             Some((&spend_vk, &output_vk)),
             Some(&orchard::circuit::VerifyingKey::build(
@@ -821,8 +973,53 @@ where
             ))
         })?;
         drop(db);
-        self.send_authorized_transactions(&NonEmpty::new(txid))
+        // Tx is stored and notes marked spent; broadcast can still fail after the network accepts it.
+        // Return the txid either way so the caller rebroadcasts this tx, not a second payment.
+        let txid_hex = hex::encode(txid.as_ref());
+        match self
+            .send_authorized_transactions(&NonEmpty::new(txid))
             .await
+        {
+            Ok(()) => Ok(PcztSendOutcome::Sent { txid: txid_hex }),
+            Err(Error::SendFailed { code, reason }) => Ok(PcztSendOutcome::BroadcastFailed {
+                txid: txid_hex,
+                code,
+                reason,
+            }),
+            Err(Error::Grpc(status)) => Ok(PcztSendOutcome::BroadcastFailed {
+                txid: txid_hex,
+                code: -1,
+                reason: status.to_string(),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Rebroadcast an already-stored transaction by txid. Idempotent: a txid is mined at most
+    /// once, so resending a tx the network already has can never create a second payment.
+    pub async fn rebroadcast_transaction(&self, txid: TxId) -> Result<PcztSendOutcome, Error> {
+        let txid_hex = hex::encode(txid.as_ref());
+        match self
+            .send_authorized_transactions(&NonEmpty::new(txid))
+            .await
+        {
+            Ok(()) => Ok(PcztSendOutcome::Sent { txid: txid_hex }),
+            // The network already knowing this tx is success, not failure.
+            Err(Error::SendFailed { reason, .. }) if tx_already_known(&reason) => {
+                Ok(PcztSendOutcome::Sent { txid: txid_hex })
+            }
+            Err(Error::SendFailed { code, reason }) => Ok(PcztSendOutcome::BroadcastFailed {
+                txid: txid_hex,
+                code,
+                reason,
+            }),
+            Err(Error::Grpc(status)) => Ok(PcztSendOutcome::BroadcastFailed {
+                txid: txid_hex,
+                code: -1,
+                reason: status.to_string(),
+            }),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn pczt_combine(&self, pczts: Vec<Pczt>) -> Result<Pczt, Error> {
@@ -848,4 +1045,45 @@ pub(crate) fn usk_from_seed_str(
         SeedFingerprint::from_seed(seed.expose_secret()).expect("seed fingerprint");
     let usk = UnifiedSpendingKey::from_seed(network, seed.expose_secret(), account_id.try_into()?)?;
     Ok((usk, seed_fingerprint))
+}
+
+#[cfg(test)]
+mod pczt_send_outcome_tests {
+    use super::{tx_already_known, PcztSendOutcome};
+
+    #[test]
+    fn already_known_broadcast_errors_are_treated_as_success() {
+        for r in [
+            "tx already in mempool",
+            "txn-already-known",
+            "Duplicate transaction",
+            "already in block chain",
+        ] {
+            assert!(tx_already_known(r), "should treat as already-known: {r}");
+        }
+        for r in [
+            "temporary failure, please try again",
+            "insufficient fee",
+            "",
+        ] {
+            assert!(!tx_already_known(r), "must NOT treat as already-known: {r}");
+        }
+    }
+
+    #[test]
+    fn outcome_serializes_with_status_tag_and_txid() {
+        let sent = serde_json::to_value(PcztSendOutcome::Sent { txid: "ab".into() }).unwrap();
+        assert_eq!(sent["status"], "sent");
+        assert_eq!(sent["txid"], "ab");
+
+        let failed = serde_json::to_value(PcztSendOutcome::BroadcastFailed {
+            txid: "cd".into(),
+            code: 7,
+            reason: "boom".into(),
+        })
+        .unwrap();
+        assert_eq!(failed["status"], "broadcast_failed");
+        assert_eq!(failed["txid"], "cd");
+        assert_eq!(failed["code"], 7);
+    }
 }

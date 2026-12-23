@@ -22,6 +22,8 @@ export interface TransferBalanceFormType {
   formData: TransferBalanceFormData;
   pcztTransferStatus: PcztTransferStatus;
   lastError: string | null;
+  broadcastTxid: string | null;
+  rebroadcastPendingTx: () => Promise<void>;
   nextStep: () => void;
   handleChange: TransferBalanceFormHandleChange;
   submitForm: () => void;
@@ -36,7 +38,13 @@ export enum TransferStep {
 
 const useTransferBalanceForm = (): TransferBalanceFormType => {
   const { state } = useWebZjsContext();
-  const { handlePcztTransaction, pcztTransferStatus, lastError } = usePczt();
+  const {
+    handlePcztTransaction,
+    pcztTransferStatus,
+    lastError,
+    broadcastTxid,
+    rebroadcastPendingTx,
+  } = usePczt();
   const [currentStep, setCurrentStep] = useState<TransferStep>(0);
   const [formData, setFormData] = useState<TransferBalanceFormData>({
     amount: '',
@@ -73,6 +81,8 @@ const useTransferBalanceForm = (): TransferBalanceFormType => {
     formData,
     pcztTransferStatus,
     lastError,
+    broadcastTxid,
+    rebroadcastPendingTx,
     nextStep,
     handleChange,
     submitForm,

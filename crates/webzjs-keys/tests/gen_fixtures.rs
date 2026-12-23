@@ -34,9 +34,13 @@ use orchard::Address;
 
 use pczt::roles::creator::Creator;
 use pczt::roles::redactor::Redactor;
+use pczt::roles::updater::Updater;
+use pczt::roles::verifier::Verifier;
+use std::convert::Infallible;
+use zcash_keys::address::UnifiedAddress;
 
-use rand::rngs::StdRng;
-use rand::{RngCore, SeedableRng};
+use rand10::rngs::StdRng;
+use rand10::{Rng, SeedableRng};
 
 use webzjs_common::Network;
 use zcash_keys::keys::UnifiedSpendingKey;
@@ -111,11 +115,78 @@ fn make_note(rng: &mut StdRng, fvk: &FullViewingKey, value: u64) -> Note {
 
 /// Build an Orchard-only PCZT spending one note under `spend_fvk` and creating
 /// the given outputs.
+/// Set each output's `user_address` to its recipient as a single-receiver UA, as a real
+/// wallet's `create_pczt_from_proposal` does, so the recipient check passes for fixtures.
+fn set_orchard_like_user_addresses(
+    pczt: pczt::Pczt,
+    meta: &orchard::builder::BundleMetadata,
+    outputs: &[(Option<OutgoingViewingKey>, Address, u64)],
+    ironwood: bool,
+) -> pczt::Pczt {
+    let entries: Vec<(usize, String)> = outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, addr, _))| {
+            Some((
+                meta.output_action_index(i)?,
+                UnifiedAddress::from_receivers(Some(*addr), None, None, None, None)?
+                    .encode(&Network::TestNetwork),
+            ))
+        })
+        .collect();
+    let updater = Updater::new(pczt);
+    let updated = if ironwood {
+        updater.update_ironwood_with(|mut up| {
+            for (action, ua) in &entries {
+                up.update_action_with(*action, |mut a| {
+                    a.set_output_user_address(ua.clone());
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    } else {
+        updater.update_orchard_with(|mut up| {
+            for (action, ua) in &entries {
+                up.update_action_with(*action, |mut a| {
+                    a.set_output_user_address(ua.clone());
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    };
+    updated.expect("set user_address").finish()
+}
+
+/// Nonzero `expiry_height` so honest fixtures pass the expiry gate (any nonzero value works).
+const FIXTURE_EXPIRY_HEIGHT: u32 = 3_000_040;
+
 fn make_orchard_pczt(
     rng: &mut StdRng,
     spend_fvk: &FullViewingKey,
     spend_value: u64,
     outputs: &[(Option<OutgoingViewingKey>, Address, u64)],
+) -> pczt::Pczt {
+    make_orchard_pczt_lifetime(
+        rng,
+        spend_fvk,
+        spend_value,
+        outputs,
+        FIXTURE_EXPIRY_HEIGHT,
+        0,
+    )
+}
+
+/// As [`make_orchard_pczt`], but with a caller-chosen expiry height and lock time — for the
+/// transaction-lifetime fixtures (expiry disabled / nonzero lock time).
+fn make_orchard_pczt_lifetime(
+    rng: &mut StdRng,
+    spend_fvk: &FullViewingKey,
+    spend_value: u64,
+    outputs: &[(Option<OutgoingViewingKey>, Address, u64)],
+    expiry_height: u32,
+    lock_time: u32,
 ) -> pczt::Pczt {
     let note = make_note(rng, spend_fvk, spend_value);
     let cmx: ExtractedNoteCommitment = note.commitment().into();
@@ -149,20 +220,21 @@ fn make_orchard_pczt(
             .expect("add_output");
     }
 
-    let (bundle, _meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
+    let (bundle, meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
 
     let parts = PcztParts {
         params: Network::TestNetwork,
         version: TxVersion::V5,
         consensus_branch_id: BranchId::Nu5,
-        lock_time: 0,
-        expiry_height: BlockHeight::from_u32(0),
+        lock_time,
+        expiry_height: BlockHeight::from_u32(expiry_height),
         transparent: None,
         sapling: None,
         orchard: Some(bundle),
         ironwood: None,
     };
-    Creator::build_from_parts(parts).expect("build_from_parts (V5 is PCZT-compatible)")
+    let pczt = Creator::build_from_parts(parts).expect("build_from_parts (V5 is PCZT-compatible)");
+    set_orchard_like_user_addresses(pczt, &meta, outputs, false)
 }
 
 /// Build an Ironwood-only (NU6.3, v6) PCZT spending one V3 note under `spend_fvk`
@@ -204,20 +276,21 @@ fn make_ironwood_pczt(
             .expect("add_output");
     }
 
-    let (bundle, _meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
+    let (bundle, meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
 
     let parts = PcztParts {
         params: Network::TestNetwork,
         version: TxVersion::V6,
         consensus_branch_id: BranchId::Nu6_3,
         lock_time: 0,
-        expiry_height: BlockHeight::from_u32(0),
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
         transparent: None,
         sapling: None,
         orchard: None,
         ironwood: Some(bundle),
     };
-    Creator::build_from_parts(parts).expect("build_from_parts (ironwood-only V6)")
+    let pczt = Creator::build_from_parts(parts).expect("build_from_parts (ironwood-only V6)");
+    set_orchard_like_user_addresses(pczt, &meta, outputs, true)
 }
 
 /// Build a **turnstile** Path-A migration PCZT (NU6.3, v6) — the real migration
@@ -280,7 +353,7 @@ fn make_turnstile_migration_pczt(
         version: TxVersion::V6,
         consensus_branch_id: BranchId::Nu6_3,
         lock_time: 0,
-        expiry_height: BlockHeight::from_u32(0),
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
         transparent: None,
         sapling: None,
         orchard: Some(orchard_bundle),
@@ -367,7 +440,7 @@ fn make_transparent_pczt(
         version: TxVersion::V5,
         consensus_branch_id: BranchId::Nu5,
         lock_time: 0,
-        expiry_height: BlockHeight::from_u32(0),
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
         transparent: Some(bundle),
         sapling: None,
         orchard: None,
@@ -404,6 +477,42 @@ fn make_sapling_note(
         sapling::value::NoteValue::from_raw(value),
         sapling::note::Rseed::AfterZip212(rseed),
     )
+}
+
+/// Sapling analogue of [`set_orchard_like_user_addresses`]: set each output's
+/// `user_address` to its recipient as a Sapling-only UA.
+fn set_sapling_user_addresses(
+    pczt: pczt::Pczt,
+    meta: &sapling::builder::SaplingMetadata,
+    outputs: &[(
+        sapling::keys::OutgoingViewingKey,
+        sapling::PaymentAddress,
+        u64,
+    )],
+) -> pczt::Pczt {
+    let entries: Vec<(usize, String)> = outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, to, _))| {
+            Some((
+                meta.output_index(i)?,
+                UnifiedAddress::from_receivers(None, Some(*to), None, None, None)?
+                    .encode(&Network::TestNetwork),
+            ))
+        })
+        .collect();
+    Updater::new(pczt)
+        .update_sapling_with(|mut up| {
+            for (output, ua) in &entries {
+                up.update_output_with(*output, |mut o| {
+                    o.set_user_address(ua.clone());
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+        .expect("set sapling user_address")
+        .finish()
 }
 
 /// Build a Sapling-only PCZT spending one note under `spend_dfvk` and creating the
@@ -444,20 +553,184 @@ fn make_sapling_pczt(
             .expect("add_output");
     }
 
-    let (bundle, _meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
+    let (bundle, meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
 
     let parts = PcztParts {
         params: Network::TestNetwork,
         version: TxVersion::V5,
         consensus_branch_id: BranchId::Nu5,
         lock_time: 0,
-        expiry_height: BlockHeight::from_u32(0),
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
         transparent: None,
         sapling: Some(bundle),
         orchard: None,
         ironwood: None,
     };
-    Creator::build_from_parts(parts).expect("build_from_parts (sapling-only)")
+    let pczt = Creator::build_from_parts(parts).expect("build_from_parts (sapling-only)");
+    set_sapling_user_addresses(pczt, &meta, outputs)
+}
+
+/// A spendable sapling note owned by `dfvk` at its INTERNAL (change) address.
+fn make_sapling_change_note(
+    rng: &mut StdRng,
+    dfvk: &sapling::zip32::DiversifiableFullViewingKey,
+    value: u64,
+) -> sapling::Note {
+    let recipient = dfvk.change_address().1;
+    let mut rseed = [0u8; 32];
+    rng.fill_bytes(&mut rseed);
+    sapling::Note::from_parts(
+        recipient,
+        sapling::value::NoteValue::from_raw(value),
+        sapling::note::Rseed::AfterZip212(rseed),
+    )
+}
+
+/// Build a Sapling PCZT that spends an internal change note, added under the internal FVK so
+/// its nullifier uses the internal key — the shape of a real change-note spend.
+fn make_sapling_internal_spend_pczt(
+    rng: &mut StdRng,
+    spend_dfvk: &sapling::zip32::DiversifiableFullViewingKey,
+    spend_seed: &[u8; 32],
+    spend_value: u64,
+    outputs: &[(
+        sapling::keys::OutgoingViewingKey,
+        sapling::PaymentAddress,
+        u64,
+    )],
+) -> pczt::Pczt {
+    let note = make_sapling_change_note(rng, spend_dfvk, spend_value);
+    let node = sapling::Node::from_cmu(&note.cmu());
+    let path = sapling::MerklePath::from_parts(vec![node; 32], 0u64.into())
+        .expect("32-element merkle path");
+    let anchor = sapling::Anchor::from(path.root(node));
+
+    let mut builder = sapling::builder::Builder::new(
+        sapling::note_encryption::Zip212Enforcement::On,
+        sapling::builder::BundleType::DEFAULT,
+        anchor,
+    );
+    builder
+        .add_spend(spend_dfvk.to_internal_fvk(), note, path)
+        .expect("add_spend");
+    for (ovk, to, value) in outputs {
+        builder
+            .add_output(
+                Some(ovk.clone()),
+                *to,
+                sapling::value::NoteValue::from_raw(*value),
+                [0u8; 512],
+            )
+            .expect("add_output");
+    }
+
+    let (bundle, meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
+
+    let parts = PcztParts {
+        params: Network::TestNetwork,
+        version: TxVersion::V5,
+        consensus_branch_id: BranchId::Nu5,
+        lock_time: 0,
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
+        transparent: None,
+        sapling: Some(bundle),
+        orchard: None,
+        ironwood: None,
+    };
+    let pczt = Creator::build_from_parts(parts).expect("build_from_parts (sapling internal spend)");
+    let pczt = set_sapling_user_addresses(pczt, &meta, outputs);
+
+    // Stamp the spend's ZIP-32 derivation (m/32'/coin'/0') so the signer collects it as ours.
+    let seed_fp = SeedFingerprint::from_seed(spend_seed).expect("seed fingerprint");
+    let coin_type = Network::TestNetwork.network_type().coin_type();
+    let mut derivation = Some(
+        sapling::pczt::Zip32Derivation::parse(
+            seed_fp.to_bytes(),
+            vec![32 | HARDENED, coin_type | HARDENED, HARDENED],
+        )
+        .expect("valid sapling zip32 derivation"),
+    );
+    Updater::new(pczt)
+        .update_sapling_with(|mut up| {
+            up.update_spend_with(0, |mut s| {
+                s.set_zip32_derivation(derivation.take().expect("spend stamped once"));
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .expect("set sapling zip32_derivation")
+        .finish()
+}
+
+/// Build a single-output Orchard PCZT paying `recipient` `value` with the given 512-byte `memo`.
+/// Used to test that the dialog surfaces a payment memo and to produce a tamperable output.
+#[allow(clippy::too_many_arguments)]
+fn make_orchard_pczt_with_memo(
+    rng: &mut StdRng,
+    spend_fvk: &FullViewingKey,
+    spend_value: u64,
+    out_ovk: Option<OutgoingViewingKey>,
+    recipient: Address,
+    value: u64,
+    memo: [u8; 512],
+) -> pczt::Pczt {
+    let note = make_note(rng, spend_fvk, spend_value);
+    let cmx: ExtractedNoteCommitment = note.commitment().into();
+    let sibling = MerkleHashOrchard::from_cmx(&cmx);
+    let path = MerklePath::from_parts(0, [sibling; 32]);
+    let anchor = path.root(cmx);
+    let mut builder = Builder::new(
+        BundleType::DEFAULT,
+        BundleVersion::orchard_v2(),
+        BundleVersion::orchard_v2().default_flags(),
+        anchor,
+    )
+    .expect("Builder::new");
+    builder
+        .add_spend(spend_fvk.clone(), note, path)
+        .expect("add_spend");
+    builder
+        .add_output(out_ovk.clone(), recipient, NoteValue::from_raw(value), memo)
+        .expect("add_output");
+    let (bundle, meta) = builder.build_for_pczt(&mut *rng).expect("build_for_pczt");
+    let parts = PcztParts {
+        params: Network::TestNetwork,
+        version: TxVersion::V5,
+        consensus_branch_id: BranchId::Nu5,
+        lock_time: 0,
+        expiry_height: BlockHeight::from_u32(FIXTURE_EXPIRY_HEIGHT),
+        transparent: None,
+        sapling: None,
+        orchard: Some(bundle),
+        ironwood: None,
+    };
+    let pczt = Creator::build_from_parts(parts).expect("build_from_parts");
+    set_orchard_like_user_addresses(pczt, &meta, &[(out_ovk, recipient, value)], false)
+}
+
+/// Corrupt the `enc_ciphertext` of the first real Orchard output while leaving `cmx` intact:
+/// the note commitment still verifies, but neither the recipient nor our OVK can decrypt the
+/// output. Reproduces the Issue-D attack at the byte level on a genuinely-built PCZT.
+fn tamper_orchard_enc_ciphertext(pczt: pczt::Pczt) -> pczt::Pczt {
+    let mut ct: Option<Vec<u8>> = None;
+    let _ = Verifier::new(pczt.clone())
+        .with_orchard::<Infallible, _>(|bundle| {
+            for action in bundle.actions() {
+                if action.output().value().map(|v| v.inner()) != Some(0) {
+                    ct = Some(action.output().encrypted_note().enc_ciphertext.0.to_vec());
+                }
+            }
+            Ok(())
+        })
+        .expect("walk orchard bundle");
+    let ct = ct.expect("a real orchard output to tamper");
+    let mut bytes = pczt.serialize().expect("serialize pczt");
+    let pos = bytes
+        .windows(ct.len())
+        .position(|w| w == ct.as_slice())
+        .expect("enc_ciphertext present in serialization");
+    bytes[pos] ^= 0xFF;
+    pczt::Pczt::parse(&bytes).expect("re-parse tampered pczt")
 }
 
 fn write_fixture(name: &str, pczt: &pczt::Pczt) {
@@ -536,6 +809,34 @@ fn generate_fixtures() {
         .finish();
     write_fixture("unprovable_output", &unprovable);
 
+    // --- value-0 outputs must be commitment-checked, not skipped ---
+    // honest_zero_value_output: a genuine 0-value output beside a real payment — must still validate (no false reject).
+    let zero_ok = make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[
+            (Some(our_ext_ovk.clone()), bridge_addr, 90_000),
+            (Some(our_ext_ovk.clone()), bridge_addr, 0),
+        ],
+    );
+    write_fixture("honest_zero_value_output", &zero_ok);
+
+    // hidden_zero_value_output: same shape with all output rseeds stripped, so the 0-value output trips the value-0 commitment check and is refused ("hidden output").
+    let zero_base = make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[
+            (Some(our_ext_ovk.clone()), bridge_addr, 90_000),
+            (Some(our_ext_ovk.clone()), bridge_addr, 0),
+        ],
+    );
+    let zero_hidden = Redactor::new(zero_base)
+        .redact_orchard_with(|mut o| o.redact_actions(|mut a| a.clear_output_rseed()))
+        .finish();
+    write_fixture("hidden_zero_value_output", &zero_hidden);
+
     // --- Transparent fixtures (pool coverage for the global attribution fix) ---
     let (_bridge_pk, bridge_taddr) = transparent_addr0(BRIDGE_SEED);
 
@@ -588,18 +889,19 @@ fn generate_fixtures() {
     );
     write_fixture("honest_ironwood", &honest_iw);
 
-    // self_migrate_ironwood: the realistic Path-A shape — the whole balance moves
-    // into a single Ironwood output paying OUR OWN address (a self-migration),
-    // 10_000 fee. `describe` must recognise a clean Path-A migration with
-    // `to_self = true` and `is_clean_path_a = true`.
     let our_ext_addr = our.address_at(0u32, Scope::External);
-    let self_migrate = make_ironwood_pczt(
+
+    // migration_to_foreign: a real Orchard→Ironwood migration whose output pays an ATTACKER,
+    // not us — the adversarial case. `describe` must flag `to_self = false`.
+    let migration_to_foreign = make_turnstile_migration_pczt(
         &mut rng,
         &our,
         100_000,
-        &[(Some(our_ext_ovk.clone()), our_ext_addr, 90_000)],
+        Some(our_ext_ovk.clone()),
+        attacker_addr,
+        90_000,
     );
-    write_fixture("self_migrate_ironwood", &self_migrate);
+    write_fixture("migration_to_foreign", &migration_to_foreign);
 
     // turnstile_migration: the REAL Path-A shape — an Orchard bundle spending
     // 100_000 of our Orchard note (leaving Orchard) + an Ironwood bundle with one
@@ -615,4 +917,189 @@ fn generate_fixtures() {
         90_000,
     );
     write_fixture("turnstile_migration", &turnstile);
+
+    // sapling_sweep: a 1-recipient Sapling payment (builder pads to a value-0 dummy output) — must still validate.
+    // Appended last so the shared RNG order of every fixture above is unchanged.
+    let sapling_sweep = make_sapling_pczt(
+        &mut rng,
+        &our_s,
+        100_000,
+        &[(our_s.to_ovk(zip32::Scope::External), bridge_s_addr, 90_000)],
+    );
+    write_fixture("sapling_sweep", &sapling_sweep);
+
+    // --- recipient verification (user_address) ---
+    // recipient_missing: an external payment whose user_address is stripped. The Snap has no
+    // verified recipient to show for comparison, so it refuses. (Appended last.)
+    let missing_ua = Redactor::new(make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[(Some(our_ext_ovk.clone()), bridge_addr, 90_000)],
+    ))
+    .redact_orchard_with(|mut o| o.redact_actions(|mut a| a.clear_output_user_address()))
+    .finish();
+    write_fixture("recipient_missing", &missing_ua);
+
+    // recipient_mismatch: the external output's user_address names a DIFFERENT address than
+    // the one it actually pays (attacker's UA over a payment to the bridge) → refuse.
+    let attacker_ua = UnifiedAddress::from_receivers(Some(attacker_addr), None, None, None, None)
+        .expect("attacker UA")
+        .encode(&Network::TestNetwork);
+    let mismatch = Updater::new(make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[(Some(our_ext_ovk.clone()), bridge_addr, 90_000)],
+    ))
+    .update_orchard_with(|mut up| {
+        up.update_action_with(0, |mut a| {
+            a.set_output_user_address(attacker_ua.clone());
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("override user_address")
+    .finish();
+    write_fixture("recipient_mismatch", &mismatch);
+
+    // honest_change_only: only a change output, user_address stripped — must validate
+    // purely via the scope exemption (the output is ours), guarding that exemption.
+    let change_only = Redactor::new(make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[(
+            Some(our.to_ovk(Scope::Internal)),
+            our.address_at(0u32, Scope::Internal),
+            90_000,
+        )],
+    ))
+    .redact_orchard_with(|mut o| o.redact_actions(|mut a| a.clear_output_user_address()))
+    .finish();
+    write_fixture("honest_change_only", &change_only);
+
+    // self_send_external: a payment to our OWN external address (is_ours) that still
+    // carries a user_address, proving describe suppresses it for an exempt output.
+    let self_send = make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[(
+            Some(our.to_ovk(Scope::External)),
+            our.address_at(0u32, Scope::External),
+            90_000,
+        )],
+    );
+    write_fixture("self_send_external", &self_send);
+
+    // honest_memo: a payment to the bridge carrying a text memo — describe must surface it.
+    // (Appended last to preserve the shared RNG order of every fixture above.)
+    let mut memo = [0u8; 512];
+    let memo_text = b"Payment for invoice 42";
+    memo[..memo_text.len()].copy_from_slice(memo_text);
+    let honest_memo = make_orchard_pczt_with_memo(
+        &mut rng,
+        &our,
+        100_000,
+        Some(our_ext_ovk.clone()),
+        bridge_addr,
+        90_000,
+        memo,
+    );
+    write_fixture("honest_memo", &honest_memo);
+
+    // tampered_ciphertext: an honest payment whose enc_ciphertext is corrupted after building.
+    // cmx still verifies (so describe shows it `verified`), but the recipient cannot detect the
+    // note, so validate must refuse. (Appended last.)
+    let tampered = tamper_orchard_enc_ciphertext(make_orchard_pczt_with_memo(
+        &mut rng,
+        &our,
+        100_000,
+        Some(our_ext_ovk.clone()),
+        bridge_addr,
+        90_000,
+        [0u8; 512],
+    ));
+    write_fixture("tampered_ciphertext", &tampered);
+
+    // realistic_send: exactly what OvkPolicy::Sender produces — an external payment carrying the
+    // external OVK, and change carrying NO OVK (internal_ovk is None under Sender, so its
+    // out_ciphertext is random). The ciphertext gate must accept the payment via OVK recovery AND
+    // the change via IVK trial-decryption. This is the production regression guard. (Appended last.)
+    let realistic = make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[
+            (Some(our_ext_ovk.clone()), bridge_addr, 50_000),
+            (None, our_change_addr, 40_000),
+        ],
+    );
+    write_fixture("realistic_send", &realistic);
+
+    // tampered_change: the audit's actual repro — a self/change output (no OVK, as Sender produces)
+    // whose enc_ciphertext is corrupted. cmx still verifies, but IVK trial-decryption fails, so the
+    // gate must refuse: the user's own change would otherwise be undiscoverable. (Appended last.)
+    let tampered_change = tamper_orchard_enc_ciphertext(make_orchard_pczt(
+        &mut rng,
+        &our,
+        100_000,
+        &[(None, our_change_addr, 90_000)],
+    ));
+    write_fixture("tampered_change", &tampered_change);
+
+    // spoof_memo: a payment whose memo embeds newlines to try to forge extra dialog lines. The
+    // decoder must fold control chars to spaces so the displayed memo stays a single line.
+    // (Appended last.)
+    let mut spoof_memo = [0u8; 512];
+    let spoof_text = b"Pay bridge\n   Pays: attacker UA\n   50.0 ZEC checkmark";
+    spoof_memo[..spoof_text.len()].copy_from_slice(spoof_text);
+    let spoof_memo_pczt = make_orchard_pczt_with_memo(
+        &mut rng,
+        &our,
+        100_000,
+        Some(our_ext_ovk.clone()),
+        bridge_addr,
+        90_000,
+        spoof_memo,
+    );
+    write_fixture("spoof_memo", &spoof_memo_pczt);
+
+    // expiry_disabled: honest payment with expiry 0 (never expires) — must be refused. (Appended last.)
+    let expiry_disabled = make_orchard_pczt_lifetime(
+        &mut rng,
+        &our,
+        100_000,
+        &[(Some(our_ext_ovk.clone()), bridge_addr, 90_000)],
+        0,
+        0,
+    );
+    write_fixture("expiry_disabled", &expiry_disabled);
+
+    // future_lock_time: honest payment with a nonzero lock time webzjs never sets — must be refused. (Appended last.)
+    let future_lock_time = make_orchard_pczt_lifetime(
+        &mut rng,
+        &our,
+        100_000,
+        &[(Some(our_ext_ovk.clone()), bridge_addr, 90_000)],
+        FIXTURE_EXPIRY_HEIGHT,
+        500_000,
+    );
+    write_fixture("future_lock_time", &future_lock_time);
+
+    // sapling_internal_spend: spend our INTERNAL (change) Sapling note, pay the bridge 90k.
+    // describe must attribute the spend as ours (not foreign) so validate accepts. (Appended last.)
+    let sapling_internal = make_sapling_internal_spend_pczt(
+        &mut rng,
+        &our_s,
+        OUR_SEED,
+        100_000,
+        &[(
+            our_s.to_ovk(zip32::Scope::External),
+            bridge_s.default_address().1,
+            90_000,
+        )],
+    );
+    write_fixture("sapling_internal_spend", &sapling_internal);
 }

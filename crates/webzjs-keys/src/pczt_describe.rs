@@ -24,7 +24,7 @@ use wasm_bindgen::prelude::*;
 use orchard::keys::{FullViewingKey as OrchardFvk, Scope};
 use pczt::roles::verifier::Verifier;
 use webzjs_common::{pool, MigrationSummary, Network, Pczt, PcztOutputSummary, PcztSummary};
-use zcash_keys::address::UnifiedAddress;
+use zcash_keys::address::{Address, UnifiedAddress};
 use zcash_keys::encoding::AddressCodec;
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::AccountPubKey;
@@ -78,8 +78,9 @@ pub fn pczt_validate(
 // crafted spoof PCZTs without a browser. See tests/spoof_pczt.rs.
 // ---------------------------------------------------------------------------
 
-/// ZIP-317 marginal fee per logical action, in zatoshis.
-const MARGINAL_FEE: u64 = 5_000;
+/// Lower-bound marginal fee per logical action, in zatoshis. Uses the ZIP 2009
+/// (ZIP-317 Rev 2) value so this floor accepts both pre- and post-reduction fees.
+const MARGINAL_FEE: u64 = 1_000;
 /// ZIP-317 grace: the conventional fee covers at least this many logical actions.
 const GRACE_ACTIONS: u64 = 2;
 /// Defense-in-depth ceiling: a fee more than this multiple of the ZIP-317
@@ -100,6 +101,16 @@ struct Analysis {
     /// A declared value disagreed with its value commitment (`cv` / `cv_net`),
     /// i.e. the cleartext numbers were tampered relative to what is signed.
     cv_mismatch: bool,
+    /// A value-0 output failed its note-commitment check (the "hidden output" trick).
+    output_commitment_mismatch: bool,
+    /// A payment to someone else carries no `user_address`, or one that doesn't pay the
+    /// output's real receiver — no verified recipient to show, so refuse.
+    recipient_unverifiable: bool,
+    /// A real output's `enc_ciphertext` did not decrypt to the signed note, so we cannot prove its
+    /// recipient can detect the payment — refuse.
+    ciphertext_unverifiable: bool,
+    /// Lock time could not be determined (conflicting per-input requirements) — refuse.
+    lock_time_undeterminable: bool,
     /// ZIP-317 logical action count, for the conventional-fee floor.
     logical_actions: u64,
 }
@@ -156,6 +167,50 @@ pub fn pczt_validate_inner(
             "a declared value does not match its value commitment".into(),
         ));
     }
+    if a.output_commitment_mismatch {
+        return Err(Error::PcztValidate(
+            "an output's note commitment does not match its declared value; refusing to sign a \
+             transaction with a hidden output"
+                .into(),
+        ));
+    }
+    if a.recipient_unverifiable {
+        return Err(Error::PcztValidate(
+            "a payment's recipient address could not be verified against the transaction; \
+             refusing to sign"
+                .into(),
+        ));
+    }
+    if a.ciphertext_unverifiable {
+        return Err(Error::PcztValidate(
+            "a shielded output's ciphertext could not be verified; the recipient may be unable \
+             to detect the payment, refusing to sign"
+                .into(),
+        ));
+    }
+    // Zero expiry never expires: the signed tx could be withheld and broadcast later.
+    if a.summary.expiry_height == 0 {
+        return Err(Error::PcztValidate(
+            "transaction expiry is disabled (expiry height 0); it would never expire, refusing \
+             to sign"
+                .into(),
+        ));
+    }
+    // Undeterminable lock time (conflicting requirements) → unextractable tx; refuse.
+    if a.lock_time_undeterminable {
+        return Err(Error::PcztValidate(
+            "transaction lock time cannot be determined (conflicting input lock requirements), \
+             refusing to sign"
+                .into(),
+        ));
+    }
+    // webzjs never sets a lock time; refuse any nonzero committed value.
+    if a.summary.lock_time != 0 {
+        return Err(Error::PcztValidate(format!(
+            "transaction has a nonzero lock time ({}) that could delay it, refusing to sign",
+            a.summary.lock_time
+        )));
+    }
     if let Some(unprovable) = a.summary.outputs.iter().find(|o| !o.verified) {
         return Err(Error::PcztValidate(format!(
             "refusing: {} output is not commitment-bound (unprovable)",
@@ -190,12 +245,152 @@ pub fn pczt_validate_inner(
 
 /// Encode an Orchard receiver as a Unified Address string for display.
 fn encode_orchard(network: &Network, addr: &orchard::Address) -> Option<String> {
-    UnifiedAddress::from_receivers(Some(*addr), None, None).map(|ua| ua.encode(network))
+    UnifiedAddress::from_receivers(Some(*addr), None, None, None, None).map(|ua| ua.encode(network))
 }
 
 /// Encode a Sapling receiver as a Unified Address string for display.
 fn encode_sapling(network: &Network, addr: &sapling::PaymentAddress) -> Option<String> {
-    UnifiedAddress::from_receivers(None, Some(*addr), None).map(|ua| ua.encode(network))
+    UnifiedAddress::from_receivers(None, Some(*addr), None, None, None).map(|ua| ua.encode(network))
+}
+
+/// Decode a claimed recipient address into its per-pool receiver encodings, matching
+/// exactly how `pczt_describe` encodes output recipients. Lets the signing dialog verify
+/// the site's claimed recipient against the PCZT's real outputs instead of trusting a
+/// plain string. Returns a JSON object `{orchard, sapling, transparent}` (null if absent).
+#[wasm_bindgen]
+pub fn decode_address_receivers(network: &str, address: &str) -> Result<String, Error> {
+    let net = Network::from_str(network)?;
+    let addr = Address::decode(&net, address)
+        .ok_or_else(|| Error::KeyDecoding("could not decode recipient address".into()))?;
+    let (orchard, sapling, transparent) = match addr {
+        Address::Unified(ua) => (
+            ua.orchard().and_then(|a| encode_orchard(&net, a)),
+            ua.sapling().and_then(|a| encode_sapling(&net, a)),
+            ua.transparent().map(|a| a.encode(&net)),
+        ),
+        Address::Sapling(a) => (None, encode_sapling(&net, &a), None),
+        Address::Transparent(a) => (None, None, Some(a.encode(&net))),
+        _ => (None, None, None),
+    };
+    // Address encodings are bech32m/base58 (no quotes or backslashes), so direct
+    // interpolation is safe.
+    let field = |v: &Option<String>| match v {
+        Some(s) => format!("\"{s}\""),
+        None => "null".to_string(),
+    };
+    Ok(format!(
+        "{{\"orchard\":{},\"sapling\":{},\"transparent\":{}}}",
+        field(&orchard),
+        field(&sapling),
+        field(&transparent),
+    ))
+}
+
+// Each output's `user_address` holds the address the user entered. These helpers confirm
+// it pays the output's real (commitment-bound) receiver, so the Snap can show it to compare.
+
+/// True iff `user_address` decodes to an address whose Orchard receiver is `recipient`.
+fn user_address_pays_orchard(
+    network: &Network,
+    user_address: &str,
+    recipient: &orchard::Address,
+) -> bool {
+    matches!(
+        Address::decode(network, user_address),
+        Some(Address::Unified(ua)) if ua.orchard() == Some(recipient)
+    )
+}
+
+/// True iff `user_address` decodes to an address whose Sapling receiver is `recipient`.
+fn user_address_pays_sapling(
+    network: &Network,
+    user_address: &str,
+    recipient: &sapling::PaymentAddress,
+) -> bool {
+    match Address::decode(network, user_address) {
+        Some(Address::Unified(ua)) => ua.sapling() == Some(recipient),
+        Some(Address::Sapling(a)) => *a == *recipient,
+        _ => false,
+    }
+}
+
+/// Longest memo we surface to the dialog; longer text is truncated with an ellipsis.
+const MEMO_DISPLAY_CAP: usize = 200;
+
+/// Decode a memo for display; `None` for empty/non-text. Sanitized for one line: control chars
+/// fold to spaces (so a crafted memo can't forge extra dialog rows) and the text is length-capped.
+fn decode_memo(memo: &[u8; 512]) -> Option<String> {
+    match zcash_protocol::memo::Memo::from_bytes(&memo[..]) {
+        Ok(zcash_protocol::memo::Memo::Text(text)) => {
+            let cleaned: String = text
+                .to_string()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let s = cleaned.trim();
+            if s.is_empty() {
+                None
+            } else if s.chars().count() > MEMO_DISPLAY_CAP {
+                Some(s.chars().take(MEMO_DISPLAY_CAP).collect::<String>() + "…")
+            } else {
+                Some(s.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Prove the ciphertext decrypts to the signed note (recipient can detect it) + return its memo;
+/// `None` = tampered → refuse. Own outputs via IVK (Sender leaves change no OVK), else external OVK.
+fn recover_orchard_memo(
+    action: &orchard::pczt::Action,
+    ofvk: &OrchardFvk,
+    bundle_version: orchard::bundle::BundleVersion,
+) -> Option<[u8; 512]> {
+    for scope in [Scope::External, Scope::Internal] {
+        let ivk = orchard::keys::PreparedIncomingViewingKey::new(&ofvk.to_ivk(scope));
+        if let Ok(Some((_note, _addr, memo))) = action.decrypt_output_with_ivk(&ivk, bundle_version)
+        {
+            return Some(memo);
+        }
+    }
+    match action.recover_output_with_ovk(&ofvk.to_ovk(Scope::External), bundle_version) {
+        Ok(Some((_note, _addr, memo))) => Some(memo),
+        _ => None,
+    }
+}
+
+/// Sapling [`recover_orchard_memo`]: rebuild the `OutputDescription` (recovery ignores the zk-proof,
+/// so a placeholder stands in) then check own outputs by IVK and external payments by OVK.
+fn recover_sapling_memo(
+    output: &sapling::pczt::Output,
+    dfvk: &sapling::zip32::DiversifiableFullViewingKey,
+) -> Option<[u8; 512]> {
+    let zkproof = output.zkproof().unwrap_or([0u8; 192]);
+    let desc = sapling::bundle::OutputDescription::from_parts(
+        output.cv().clone(),
+        *output.cmu(),
+        output.ephemeral_key().clone(),
+        *output.enc_ciphertext(),
+        *output.out_ciphertext(),
+        zkproof,
+    );
+    for scope in [Scope::External, Scope::Internal] {
+        let ivk = sapling::keys::PreparedIncomingViewingKey::new(&dfvk.to_ivk(scope));
+        if let Some((_note, _addr, memo)) = sapling::note_encryption::try_sapling_note_decryption(
+            &ivk,
+            &desc,
+            sapling::note_encryption::Zip212Enforcement::On,
+        ) {
+            return Some(memo);
+        }
+    }
+    sapling::note_encryption::try_sapling_output_recovery(
+        &dfvk.to_ovk(Scope::External),
+        &desc,
+        sapling::note_encryption::Zip212Enforcement::On,
+    )
+    .map(|(_note, _addr, memo)| memo)
 }
 
 /// True iff this Orchard spend is recoverable under `ofvk`.
@@ -244,7 +439,16 @@ fn analyze_orchard_like_bundle(
     foreign_input: &mut bool,
     value_missing: &mut bool,
     cv_mismatch: &mut bool,
+    output_commitment_mismatch: &mut bool,
+    recipient_unverifiable: &mut bool,
+    ciphertext_unverifiable: &mut bool,
 ) -> u64 {
+    // Orchard pool (any protocol version) uses the Orchard note-encryption domain; Ironwood its own.
+    let bundle_version = if pool == pool::IRONWOOD {
+        orchard::bundle::BundleVersion::ironwood_v3()
+    } else {
+        orchard::bundle::BundleVersion::orchard_v3()
+    };
     // ZIP-317 logical actions, excluding fully-dummy padding the builder inserts
     // (both spend and output value 0). Such padding is invisible in the display
     // yet would otherwise inflate the fee band — see SECURITY_REPORT.md Finding 2.
@@ -264,20 +468,21 @@ fn analyze_orchard_like_bundle(
         let output = action.output();
 
         // --- spend side ---
+        // Attribute every spend by nullifier incl. value 0 (never by the declared value) — a hidden value-0 spend is refused.
+        let is_ours = orchard_spend_is_ours(spend, ofvk);
         match spend.value().map(|v| v.inner()) {
-            // Dummy padding spend; contributes nothing.
-            Some(0) => {}
-            Some(v) => {
-                if orchard_spend_is_ours(spend, ofvk) {
-                    *total_in += v;
-                } else {
+            // Redacted value: cannot balance; refuse (and flag foreign if not ours).
+            None => {
+                *value_missing = true;
+                if !is_ours {
                     *foreign_input = true;
                 }
             }
-            // Real spend with a redacted value: cannot balance or attribute.
-            None => {
-                *value_missing = true;
-                if !orchard_spend_is_ours(spend, ofvk) {
+            // Dummy adds 0, a real spend of ours adds its value, an unattributable one is refused.
+            Some(v) => {
+                if is_ours {
+                    *total_in = total_in.saturating_add(v);
+                } else {
                     *foreign_input = true;
                 }
             }
@@ -291,15 +496,17 @@ fn analyze_orchard_like_bundle(
         }
 
         // --- output side ---
+        // Bind every output to its signed cmx regardless of declared value — a hidden value-0 output (real cmx) is refused.
         match output.value().map(|v| v.inner()) {
-            // Dummy padding output; not shown.
-            Some(0) => {}
-            // Redacted value: trip `value_missing` (so `pczt_validate` rejects) but
-            // do NOT push a 0-ZEC entry into the display — that would render as a
-            // misleading "0.00000000 ZEC" output before the reject
-            // (SECURITY_REPORT.md Finding 4).
+            // Redacted value: refuse (don't push a misleading 0-ZEC row).
             None => {
                 *value_missing = true;
+            }
+            Some(0) => {
+                // Genuine padding verifies; a tampered value-0 output is refused. Not shown either way.
+                if output.verify_note_commitment(spend).is_err() {
+                    *output_commitment_mismatch = true;
+                }
             }
             Some(value) => {
                 // Bind the displayed (recipient, value) to the signed cmx.
@@ -314,12 +521,40 @@ fn analyze_orchard_like_bundle(
                     .and_then(|a| ofvk.and_then(|k| k.scope_for_address(a)));
                 let is_change = scope == Some(Scope::Internal);
                 let is_ours = scope.is_some();
-                *total_out += value;
+                // Surface the address only when verified to pay this output's real receiver;
+                // an exempt (ours) output shows nothing, an unverifiable one is refused.
+                let user_address = if is_ours {
+                    None
+                } else {
+                    let ua = output.user_address().clone();
+                    let ok = match (output.recipient().as_ref(), ua.as_deref()) {
+                        (Some(r), Some(s)) => user_address_pays_orchard(network, s, r),
+                        _ => false,
+                    };
+                    if ok {
+                        ua
+                    } else {
+                        *recipient_unverifiable = true;
+                        None
+                    }
+                };
+                // Prove the recipient can detect this output and surface its memo; an undecryptable
+                // ciphertext is refused.
+                let memo = match ofvk.and_then(|k| recover_orchard_memo(action, k, bundle_version))
+                {
+                    Some(m) => decode_memo(&m),
+                    None => {
+                        *ciphertext_unverifiable = true;
+                        None
+                    }
+                };
+                *total_out = total_out.saturating_add(value);
                 outputs.push(PcztOutputSummary {
                     pool: pool.into(),
                     recipient,
+                    user_address,
                     value,
-                    memo: None,
+                    memo,
                     is_change,
                     is_ours,
                     verified,
@@ -387,7 +622,10 @@ fn detect_migration(outputs: &[PcztOutputSummary]) -> Option<MigrationSummary> {
     if ironwood.is_empty() {
         return None;
     }
-    let amount = ironwood.iter().map(|o| o.value).sum();
+    let amount = ironwood
+        .iter()
+        .map(|o| o.value)
+        .fold(0u64, u64::saturating_add);
     // Self-migration iff every Ironwood output pays one of our own addresses.
     let to_self = ironwood.iter().all(|o| o.is_ours);
     // Clean Path A: the whole balance into a single Ironwood note, with any other
@@ -413,8 +651,7 @@ fn analyze(
 ) -> Result<Analysis, Error> {
     let ofvk = ufvk.orchard();
     let sdfvk = ufvk.sapling();
-    let sfvk = sdfvk.map(|dfvk| dfvk.fvk());
-    let tfvk = ufvk.transparent();
+    let tfvk = ufvk.p2pkh();
 
     let mut outputs: Vec<PcztOutputSummary> = Vec::new();
     let mut total_in: u64 = 0;
@@ -422,11 +659,22 @@ fn analyze(
     let mut foreign_input = false;
     let mut value_missing = false;
     let mut cv_mismatch = false;
+    let mut output_commitment_mismatch = false;
+    let mut recipient_unverifiable = false;
+    let mut ciphertext_unverifiable = false;
     let mut n_orchard_actions: u64 = 0;
     let mut n_ironwood_actions: u64 = 0;
     let mut n_sapling_actions: u64 = 0;
     let mut n_tin: u64 = 0;
     let mut n_tout: u64 = 0;
+
+    // Lifetime fields, read from the global before `Verifier` consumes the PCZT. Lock time is
+    // computed via BIP-370, never from the caller (`None` = conflicting requirements → refuse).
+    let expiry_height = *pczt.global().expiry_height();
+    let determined_lock_time =
+        pczt::common::determine_lock_time(pczt.global(), pczt.transparent().inputs());
+    let lock_time_undeterminable = determined_lock_time.is_none();
+    let lock_time = determined_lock_time.unwrap_or(0);
 
     // Each `with_*` closure runs to completion before the next, so the mutable
     // borrows of the accumulators above never overlap.
@@ -445,6 +693,9 @@ fn analyze(
                 &mut foreign_input,
                 &mut value_missing,
                 &mut cv_mismatch,
+                &mut output_commitment_mismatch,
+                &mut recipient_unverifiable,
+                &mut ciphertext_unverifiable,
             );
             Ok(())
         })
@@ -473,6 +724,9 @@ fn analyze(
                 &mut foreign_input,
                 &mut value_missing,
                 &mut cv_mismatch,
+                &mut output_commitment_mismatch,
+                &mut recipient_unverifiable,
+                &mut ciphertext_unverifiable,
             );
             Ok(())
         })
@@ -486,18 +740,25 @@ fn analyze(
                 if let Err(sapling::pczt::VerifyError::InvalidValueCommitment) = spend.verify_cv() {
                     cv_mismatch = true;
                 }
+                // Ours if the nullifier verifies under our external or internal key
+                // (a change note uses the internal one).
+                let is_ours = sdfvk.map(|dfvk| {
+                    spend.verify_nullifier(Some(dfvk.fvk())).is_ok()
+                        || spend
+                            .verify_nullifier(Some(&dfvk.to_internal_fvk()))
+                            .is_ok()
+                }) == Some(true);
                 match spend.value().map(|v| v.inner()) {
-                    Some(0) => {}
-                    Some(v) => {
-                        if sfvk.map(|fvk| spend.verify_nullifier(Some(fvk)).is_ok()) == Some(true) {
-                            total_in += v;
-                        } else {
-                            foreign_input = true;
-                        }
-                    }
                     None => {
                         value_missing = true;
                         foreign_input = true;
+                    }
+                    Some(v) => {
+                        if is_ours {
+                            total_in = total_in.saturating_add(v);
+                        } else {
+                            foreign_input = true;
+                        }
                     }
                 }
             }
@@ -508,11 +769,16 @@ fn analyze(
                     cv_mismatch = true;
                 }
                 match output.value().map(|v| v.inner()) {
-                    Some(0) => {}
                     // Redacted value: reject via `value_missing`, don't display a
                     // 0-ZEC entry (SECURITY_REPORT.md Finding 4).
                     None => {
                         value_missing = true;
+                    }
+                    Some(0) => {
+                        // Genuine padding verifies; a hidden value-0 output (real cmu) is refused. Not shown either way.
+                        if output.verify_note_commitment().is_err() {
+                            output_commitment_mismatch = true;
+                        }
                     }
                     Some(value) => {
                         let verified = output.verify_note_commitment().is_ok();
@@ -532,12 +798,37 @@ fn analyze(
                                 })
                             })
                             .unwrap_or(false);
-                        total_out += value;
+                        // Surface the user's address only for a verified payment to someone else.
+                        let user_address = if is_change {
+                            None
+                        } else {
+                            let ua = output.user_address().clone();
+                            let ok = match (addr.as_ref(), ua.as_deref()) {
+                                (Some(r), Some(s)) => user_address_pays_sapling(&network, s, r),
+                                _ => false,
+                            };
+                            if ok {
+                                ua
+                            } else {
+                                recipient_unverifiable = true;
+                                None
+                            }
+                        };
+                        // Same ciphertext + memo check as Orchard; an undecryptable output refuses.
+                        let memo = match sdfvk.and_then(|k| recover_sapling_memo(output, k)) {
+                            Some(m) => decode_memo(&m),
+                            None => {
+                                ciphertext_unverifiable = true;
+                                None
+                            }
+                        };
+                        total_out = total_out.saturating_add(value);
                         outputs.push(PcztOutputSummary {
                             pool: pool::SAPLING.into(),
                             recipient,
+                            user_address,
                             value,
-                            memo: None,
+                            memo,
                             is_change,
                             // We only positively detect the internal (change) scope for
                             // Sapling here; treat that as the extent of "ours". A
@@ -565,7 +856,7 @@ fn analyze(
             // foreign and makes the PCZT unsafe to co-sign.
             for input in bundle.inputs() {
                 let value = u64::from(*input.value());
-                total_in += value;
+                total_in = total_in.saturating_add(value);
                 let ours = TransparentAddress::from_script_from_chain(input.script_pubkey())
                     .map(|addr| {
                         transparent_addr_is_ours(&network, tfvk, &addr, input.bip32_derivation())
@@ -588,17 +879,22 @@ fn analyze(
                         transparent_addr_is_ours(&network, tfvk, &addr, output.bip32_derivation())
                     })
                     .unwrap_or(false);
-                total_out += value;
+                total_out = total_out.saturating_add(value);
                 outputs.push(PcztOutputSummary {
                     pool: pool::TRANSPARENT.into(),
                     recipient,
+                    // Transparent recipient is bound to the signed script and shown
+                    // directly; no separate user_address indirection is needed.
+                    user_address: None,
                     value,
                     memo: None,
                     is_change,
                     // `is_change` here already means "pays one of our transparent
                     // keys", i.e. ours.
                     is_ours: is_change,
-                    verified: true,
+                    // Unrecoverable (non-standard) script has no displayable recipient,
+                    // so mark it unverified for pczt_validate_inner to refuse.
+                    verified: addr.is_some(),
                 });
             }
             Ok(())
@@ -620,6 +916,8 @@ fn analyze(
         total_in,
         total_out,
         fee: total_in.saturating_sub(total_out),
+        expiry_height,
+        lock_time,
         migration,
     };
 
@@ -628,6 +926,10 @@ fn analyze(
         foreign_input,
         value_missing,
         cv_mismatch,
+        output_commitment_mismatch,
+        recipient_unverifiable,
+        ciphertext_unverifiable,
+        lock_time_undeterminable,
         logical_actions,
     })
 }

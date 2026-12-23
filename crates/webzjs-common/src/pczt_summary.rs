@@ -28,6 +28,9 @@ pub struct PcztOutputSummary {
     /// Decoded recipient address, or `None` if it could not be recovered
     /// (e.g. `ovk = None` and no note plaintext carried in the PCZT).
     pub recipient: Option<String>,
+    /// The user-entered address, verified to pay this output's real receiver and shown
+    /// for comparison. `None` for change / our own outputs.
+    pub user_address: Option<String>,
     /// Value in zatoshis.
     pub value: u64,
     /// UTF-8 memo if present and decodable.
@@ -78,6 +81,10 @@ pub struct PcztSummary {
     pub total_out: u64,
     /// Fee = `total_in - total_out`.
     pub fee: u64,
+    /// Block height the tx expires at; `0` (never expires) is refused, nonzero is displayed.
+    pub expiry_height: u32,
+    /// Committed nLockTime computed in-core from the PCZT; webzjs sets `0`, nonzero is refused.
+    pub lock_time: u32,
     /// Present iff this PCZT moves value into the Ironwood pool (a NU6.3 Path-A
     /// migration). Drives the migration-specific consent dialog. `None` for
     /// ordinary transactions.

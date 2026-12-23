@@ -17,6 +17,7 @@ const mockWebZjsState = {
 };
 
 const mockWebZjsDispatch = vi.fn();
+const mockInitWallet = vi.fn();
 const mockGetAccountData = vi.fn();
 const mockConnectWebZjsSnap = vi.fn();
 const mockInstalledSnap = null;
@@ -26,6 +27,7 @@ vi.mock('../context/WebzjsContext', () => ({
   useWebZjsContext: () => ({
     state: mockWebZjsState,
     dispatch: mockWebZjsDispatch,
+    initWallet: mockInitWallet,
   }),
 }));
 
@@ -130,7 +132,11 @@ describe('Home', () => {
     render(<Home />);
 
     const button = screen.getByRole('button');
-    fireEvent.click(button);
+    await fireEvent.click(button);
+
+    // The click handler is async (awaits initWallet, then connectWebZjsSnap);
+    // let the microtask/macrotask queue drain before asserting.
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(mockConnectWebZjsSnap).toHaveBeenCalledTimes(1);
   });

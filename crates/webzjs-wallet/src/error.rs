@@ -88,6 +88,10 @@ pub enum Error {
     PcztSend(String),
     #[error("Failed to combine Pczt: {0}")]
     PcztCombine(String),
+    // A still-pending Sent tx may already be on-chain; a new payment that spends different notes
+    // could pay the recipient twice. The caller must rebroadcast that tx or wait. Holds its txid.
+    #[error("A previous payment ({0}) is still pending and may already be on-chain. Rebroadcast that transaction, or wait for it to confirm or expire, before creating a new payment.")]
+    PendingTransaction(String),
     // TODO: Remove this. It is just to help with the inability to handle the generic tests from LRZ at the moment
     #[error("An generic error occurred: {0}")]
     Generic(String),

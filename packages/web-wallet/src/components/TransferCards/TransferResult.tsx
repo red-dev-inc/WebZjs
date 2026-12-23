@@ -12,6 +12,8 @@ interface TransferResultProps {
   resetForm: TransferBalanceFormType['resetForm'];
   isShieldTransaction?: boolean;
   errorMessage?: string | null;
+  broadcastTxid?: string | null;
+  onRebroadcast?: () => void | Promise<void>;
 }
 
 export function TransferResult({
@@ -19,6 +21,7 @@ export function TransferResult({
   resetForm,
   isShieldTransaction,
   errorMessage,
+  onRebroadcast,
 }: TransferResultProps): React.JSX.Element {
   const navigate = useNavigate();
 
@@ -61,6 +64,33 @@ export function TransferResult({
             label={'Try Again'}
           />
         )}
+      </TransactionStatusCard>
+
+    case PcztTransferStatus.BROADCAST_UNKNOWN:
+      // The tx is stored and may already be on-chain. Offer a rebroadcast of the SAME tx
+      // (idempotent) — never a fresh payment, which could pay the recipient twice.
+      return <TransactionStatusCard
+        headText={`${actionWord} still pending`}
+        statusMessage={
+          errorMessage ||
+          'This transaction may have been broadcast and could still be mined. Rebroadcast it ' +
+            'or wait — do not create a new payment.'
+        }
+        icon={<WarningSVG />}
+      >
+        <Button
+          variant="primary"
+          onClick={() => onRebroadcast?.()}
+          label={'Rebroadcast transaction'}
+        />
+        <Button
+          variant="secondary"
+          classNames="border-[#0e0e0e]"
+          onClick={() =>
+            navigate('/dashboard/account-summary', { replace: true })
+          }
+          label={'Check status in Account Summary'}
+        />
       </TransactionStatusCard>
 
     default:

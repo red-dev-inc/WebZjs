@@ -37,3 +37,40 @@ jobs:
         with:
           command: clippy
           args: --all --lib -- -D warnings -A deprecated -A unused-variables -A unused-imports
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/install-rust-toolchain
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Run native Rust tests
+        run: cargo test -p webzjs-wallet -p webzjs-keys
+
+  wasm-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/install-rust-toolchain
+        with:
+          components: rust-src
+
+      - name: Add wasm target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      # Compile-check the exact feature set production ships (wasm-parallel), which
+      # the native fmt/clippy jobs never exercise.
+      - name: Check production wasm feature set
+        run: cargo check -p webzjs-wallet --no-default-features --features="wasm-parallel,no-bundler" --target=wasm32-unknown-unknown -Z build-std="panic_abort,std"

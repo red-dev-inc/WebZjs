@@ -24,7 +24,12 @@ export function ShieldBalance(): React.JSX.Element {
   });
 
   const { getAccountData } = useWebZjsActions();
-  const { handlePcztShieldTransaction, pcztTransferStatus } = usePczt();
+  const {
+    handlePcztShieldTransaction,
+    pcztTransferStatus,
+    broadcastTxid,
+    rebroadcastPendingTx,
+  } = usePczt();
   const [shieldStatus, setShieldStatus] = useState(ShieldStatus.DEFAULT);
 
   useEffect(() => {
@@ -117,6 +122,8 @@ export function ShieldBalance(): React.JSX.Element {
           pcztTransferStatus={pcztTransferStatus}
           resetForm={() => { }}
           isShieldTransaction={true}
+          broadcastTxid={broadcastTxid}
+          onRebroadcast={rebroadcastPendingTx}
         />
       )}
 

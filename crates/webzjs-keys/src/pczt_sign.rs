@@ -1,6 +1,7 @@
 use crate::error::Error;
 use crate::{SeedFingerprint, UnifiedSpendingKey};
 use pczt::roles::signer::Signer;
+use pczt::roles::updater::Updater;
 use pczt::roles::verifier::Verifier;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -42,20 +43,28 @@ pub async fn pczt_sign_inner(
     usk: zcash_keys::keys::UnifiedSpendingKey,
     seed_fp: zip32::fingerprint::SeedFingerprint,
 ) -> Result<pczt::Pczt, Error> {
+    // Sign only what the validator cleared: re-run pczt_validate under this key and refuse on failure, so signing can't diverge from the verified display.
+    crate::pczt_describe::pczt_validate_inner(
+        network,
+        pczt.clone(),
+        &usk.to_unified_full_viewing_key(),
+    )?;
+
     // Find all the spends matching our seed.
     #[derive(Debug)]
     enum KeyRef {
         Orchard {
             index: usize,
         },
-        // NU6.3 Ironwood spends reuse the Orchard spend-authorizing key and ZIP-32
-        // derivation; they are collected and signed exactly like Orchard, only via
-        // the Ironwood bundle / `sign_ironwood`.
+        // Ironwood reuses the Orchard spend-authorizing key and ZIP-32 derivation;
+        // collected and signed like Orchard, via the Ironwood bundle.
         Ironwood {
             index: usize,
         },
         Sapling {
             index: usize,
+            // True for a change note (internal scope): it uses a different proof-generation key.
+            internal: bool,
         },
         Transparent {
             index: usize,
@@ -111,6 +120,10 @@ pub async fn pczt_sign_inner(
             })
             .map_err(|e| Error::PcztSign(format!("Invalid PCZT: {e:?}")))?
             .with_sapling::<Infallible, _>(|bundle| {
+                let internal_fvk = usk
+                    .sapling()
+                    .to_diversifiable_full_viewing_key()
+                    .to_internal_fvk();
                 for (index, spend) in bundle.spends().iter().enumerate() {
                     if let Some(account_index) =
                         spend.zip32_derivation().as_ref().and_then(|derivation| {
@@ -120,9 +133,11 @@ pub async fn pczt_sign_inner(
                             )
                         })
                     {
+                        // A change note is spent from the internal scope, which needs its own PGK.
+                        let internal = spend.verify_nullifier(Some(&internal_fvk)).is_ok();
                         keys.entry(account_index)
                             .or_default()
-                            .push(KeyRef::Sapling { index });
+                            .push(KeyRef::Sapling { index, internal });
                     }
                 }
                 Ok(())
@@ -154,6 +169,60 @@ pub async fn pczt_sign_inner(
             })
             .map_err(|e| Error::PcztSign(format!("Invalid PCZT: {e:?}")))?
             .finish();
+
+    // Attach each spend's Sapling proof-generation key (the stateless worker prover has none);
+    // it grants proving/viewing only, and a change note needs its internal-scope key.
+    let sapling_spends: Vec<(usize, bool)> = keys
+        .values()
+        .flatten()
+        .filter_map(|keyref| match keyref {
+            KeyRef::Sapling { index, internal } => Some((*index, *internal)),
+            _ => None,
+        })
+        .collect();
+    let pczt = if sapling_spends.is_empty() {
+        pczt
+    } else {
+        let external_pgk = usk.sapling().expsk().proof_generation_key();
+        let internal_pgk = if sapling_spends.iter().any(|(_, internal)| *internal) {
+            Some(
+                usk.sapling()
+                    .derive_internal()
+                    .ok_or_else(|| {
+                        Error::PcztSign(
+                            "cannot derive the internal Sapling key for a change-note spend".into(),
+                        )
+                    })?
+                    .expsk()
+                    .proof_generation_key(),
+            )
+        } else {
+            None
+        };
+        Updater::new(pczt)
+            .update_sapling_with(|mut updater| {
+                for (index, internal) in &sapling_spends {
+                    let pgk = if *internal {
+                        internal_pgk
+                            .clone()
+                            .expect("internal PGK derived above when an internal spend exists")
+                    } else {
+                        external_pgk.clone()
+                    };
+                    updater.update_spend_with(*index, |mut spend_updater| {
+                        spend_updater.set_proof_generation_key(pgk)
+                    })?;
+                }
+                Ok(())
+            })
+            .map_err(|e| {
+                Error::PcztSign(format!(
+                    "Failed to attach Sapling proof generation key: {e:?}"
+                ))
+            })?
+            .finish()
+    };
+
     let mut signer = Signer::new(pczt).unwrap();
     //.map_err(|e| anyhow!("Failed to initialize Signer: {:?}", e))?;
     for (_, spends) in keys {
@@ -163,6 +232,7 @@ pub async fn pczt_sign_inner(
                 KeyRef::Orchard { index } => {
                     signer
                         .sign_orchard(
+                            rand10::rng(),
                             index,
                             &orchard::keys::SpendAuthorizingKey::from(usk.orchard()),
                         )
@@ -174,6 +244,7 @@ pub async fn pczt_sign_inner(
                     // Ironwood reuses the Orchard spend-authorizing key.
                     signer
                         .sign_ironwood(
+                            rand10::rng(),
                             index,
                             &orchard::keys::SpendAuthorizingKey::from(usk.orchard()),
                         )
@@ -181,9 +252,10 @@ pub async fn pczt_sign_inner(
                             Error::PcztSign(format!("Failed to sign Ironwood spend {index}: {e:?}"))
                         })?;
                 }
-                KeyRef::Sapling { index } => {
+                KeyRef::Sapling { index, .. } => {
+                    // The spend-authorizing key (ask) is shared across scopes, so one ask signs both.
                     signer
-                        .sign_sapling(index, &usk.sapling().expsk.ask)
+                        .sign_sapling(rand10::rng(), index, usk.sapling().expsk().ask())
                         .map_err(|e| {
                             Error::PcztSign(format!("Failed to sign Sapling spend {index}: {e:?}"))
                         })?;

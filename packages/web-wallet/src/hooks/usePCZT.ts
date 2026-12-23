@@ -1,10 +1,12 @@
 import { useWebZjsContext } from '../context/WebzjsContext';
 import { Pczt } from '@zcashcommunitygrants/webzjs-wallet';
+import { provePcztInWorker } from '../workers/proverClient';
 import { useInvokeSnap } from './snaps/useInvokeSnap';
 import { zecToZats } from '../utils';
 import { useWebZjsActions } from './useWebzjsActions';
 import { useState } from 'react';
 import { SignPcztDetails } from '../types/snap';
+import type { TransactionHistoryEntry } from '../types/transaction';
 
 interface IUsePczt {
   handlePcztTransaction: (
@@ -19,6 +21,9 @@ interface IUsePczt {
   ) => void;
   pcztTransferStatus: PcztTransferStatus;
   lastError: string | null;
+  // Set when a broadcast failed after the tx was stored: the txid to rebroadcast.
+  broadcastTxid: string | null;
+  rebroadcastPendingTx: () => Promise<void>;
 }
 
 export enum PcztTransferStatus {
@@ -29,7 +34,15 @@ export enum PcztTransferStatus {
   SENDING_PCZT = 'Sending transaction',
   SEND_SUCCESSFUL = 'Send successful',
   SEND_ERROR = 'Send error',
+  // The tx was stored but the broadcast failed — it may still be on-chain, so the user
+  // must rebroadcast that same tx, never create a new payment.
+  BROADCAST_UNKNOWN = 'Broadcast outcome unknown',
 }
+
+// Mirrors `PcztSendOutcome` returned by the wallet's `pczt_send` / `rebroadcast_transaction`.
+type PcztSendOutcome =
+  | { status: 'sent'; txid: string }
+  | { status: 'broadcast_failed'; txid: string; code: number; reason: string };
 
 export const usePczt = (): IUsePczt => {
   const { state } = useWebZjsContext();
@@ -39,6 +52,7 @@ export const usePczt = (): IUsePczt => {
   const [pcztTransferStatus, setPcztTransferStatus] =
     useState<PcztTransferStatus>(PcztTransferStatus.CHECK_WALLET);
   const [lastError, setLastError] = useState<string | null>(null);
+  const [broadcastTxid, setBroadcastTxid] = useState<string | null>(null);
 
   const createPCZT = async (
     accountId: number,
@@ -60,7 +74,9 @@ export const usePczt = (): IUsePczt => {
 
   const provePczt = async (pczt: Pczt): Promise<Pczt> => {
     try {
-      return await state.webWallet!.pczt_prove(pczt);
+      // Prove in a worker: the Sapling Groth16 prover uses Atomics.wait, illegal on main.
+      const provedBytes = await provePcztInWorker(pczt.serialize());
+      return Pczt.from_bytes(provedBytes);
     } catch (error) {
       console.error('Error proving PCZT:', error);
       throw error;
@@ -90,25 +106,39 @@ export const usePczt = (): IUsePczt => {
     }
   };
 
-  const sendPczt = async (signedPczt: Pczt) => {
+  // Returns the outcome. Pre-broadcast failures throw (nothing stored); a broadcast failure
+  // resolves to `broadcast_failed` because the tx is already stored and may be on-chain.
+  const sendPczt = async (signedPczt: Pczt): Promise<PcztSendOutcome> => {
+    console.info('Shield: About to call pczt_send');
+    return (await state.webWallet!.pczt_send(signedPczt)) as PcztSendOutcome;
+  };
+
+  // Resend the already-stored tx by txid. Idempotent — a tx the network already has can
+  // never be mined twice, so this cannot create a second payment.
+  const rebroadcastPendingTx = async (): Promise<void> => {
+    if (!state.webWallet || !broadcastTxid) return;
+    setLastError(null);
+    setPcztTransferStatus(PcztTransferStatus.SENDING_PCZT);
     try {
-      console.info('Shield: About to call pczt_send');
-      console.info('Shield: Signed PCZT bytes:', signedPczt.serialize().length);
-      await state.webWallet!.pczt_send(signedPczt);
-      console.info('Shield: pczt_send completed successfully');
-    } catch (error) {
-      console.error('Error sending PCZT:', error);
-      console.error('Error type:', typeof error);
-      console.error('Error name:', (error as Error)?.name);
-      console.error('Error message:', (error as Error)?.message);
-      console.error('Error stack:', (error as Error)?.stack);
-      // Try to extract more info if it's a structured error
-      if (error && typeof error === 'object') {
-        console.error('Error keys:', Object.keys(error));
-        console.error('Full error object:', JSON.stringify(error, null, 2));
+      const txidBytes = new Uint8Array(Buffer.from(broadcastTxid, 'hex'));
+      const outcome = (await state.webWallet.rebroadcast_transaction(
+        txidBytes,
+      )) as PcztSendOutcome;
+      await flushDbToStore();
+      if (outcome.status === 'broadcast_failed') {
+        setLastError(
+          'The rebroadcast did not confirm. Try again, or wait for the transaction to mine or expire.' +
+            (outcome.reason ? ` (Details: ${outcome.reason})` : ''),
+        );
+        setPcztTransferStatus(PcztTransferStatus.BROADCAST_UNKNOWN);
+        return;
       }
-      setPcztTransferStatus(PcztTransferStatus.SEND_ERROR);
-      throw error;
+      setBroadcastTxid(null);
+      setPcztTransferStatus(PcztTransferStatus.SEND_SUCCESSFUL);
+      await syncStateWithWallet();
+    } catch (error) {
+      setLastError(error instanceof Error ? error.message : String(error));
+      setPcztTransferStatus(PcztTransferStatus.BROADCAST_UNKNOWN);
     }
   };
 
@@ -126,6 +156,28 @@ export const usePczt = (): IUsePczt => {
     setLastError(null); // Clear any previous error
     console.info('Shield: Starting transaction flow');
     try {
+      // Double-pay guard: if a prior Sent tx is still pending (may be on-chain), don't build a
+      // new payment that spends different notes — steer to rebroadcast. Fails open on query error.
+      try {
+        const history = await state.webWallet.get_transaction_history(accountId, 20, 0);
+        const stillPending = history.transactions.find(
+          (tx: TransactionHistoryEntry) =>
+            tx.status === 'Pending' && tx.tx_type === 'Sent',
+        );
+        if (stillPending) {
+          setBroadcastTxid(stillPending.txid);
+          setLastError(
+            'A previous payment is still pending and may already be on-chain. Sending a new ' +
+              'payment now could pay twice — rebroadcast that pending transaction, or wait for ' +
+              'it to confirm or expire, before sending again.',
+          );
+          setPcztTransferStatus(PcztTransferStatus.BROADCAST_UNKNOWN);
+          return;
+        }
+      } catch (e) {
+        console.warn('Pending-tx guard check failed, proceeding:', e);
+      }
+
       // Rust's pczt_shield/pczt_send handle sync validation internally
       // (checks if behind and syncs if needed), so no JS-layer pre-check required
       setPcztTransferStatus(PcztTransferStatus.CREATING_PCZT);
@@ -152,17 +204,33 @@ export const usePczt = (): IUsePczt => {
 
       setPcztTransferStatus(PcztTransferStatus.SENDING_PCZT);
       console.info('Shield: Broadcasting transaction');
-      await sendPczt(provedPczt);
-      console.info('Shield: Transaction broadcast complete');
+      const outcome = await sendPczt(provedPczt);
 
-      // Persist wallet state immediately after broadcast to prevent data loss on crash
+      // Persist immediately: on either outcome the tx is stored and its notes are spent, so
+      // the pending tx must survive a reload to be rebroadcast rather than silently replaced.
       await flushDbToStore();
       console.info('Shield: Wallet state persisted');
+
+      if (outcome.status === 'broadcast_failed') {
+        // The tx may already be on-chain. Do not offer a fresh payment — keep the txid so the
+        // user can rebroadcast this exact tx instead of spending different notes.
+        console.warn('Shield: broadcast failed, tx stored and may be on-chain:', outcome.reason);
+        setBroadcastTxid(outcome.txid);
+        setLastError(
+          'This transaction may have been broadcast and could still be mined. Rebroadcast it ' +
+            'or wait — do not create a new payment, which could pay twice.' +
+            (outcome.reason ? ` (Details: ${outcome.reason})` : ''),
+        );
+        setPcztTransferStatus(PcztTransferStatus.BROADCAST_UNKNOWN);
+        return;
+      }
+      setBroadcastTxid(null);
+      console.info('Shield: Transaction broadcast complete');
 
       // Log transaction history for debugging pending transaction detection
       try {
         const history = await state.webWallet.get_transaction_history(accountId, 5, 0);
-        console.info('Shield: Transaction history after broadcast:', history.transactions.map(tx => ({
+        console.info('Shield: Transaction history after broadcast:', history.transactions.map((tx: TransactionHistoryEntry) => ({
           txid: tx.txid,
           status: tx.status,
           tx_type: tx.tx_type,
@@ -255,5 +323,7 @@ export const usePczt = (): IUsePczt => {
     handlePcztShieldTransaction,
     pcztTransferStatus,
     lastError,
+    broadcastTxid,
+    rebroadcastPendingTx,
   };
 };
