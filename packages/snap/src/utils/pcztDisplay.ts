@@ -15,6 +15,11 @@ export function zecToZats(zec: string): bigint {
   return BigInt(whole || '0') * ZATS_PER_ZEC + BigInt(frac || '0');
 }
 
+/** Capitalize a pool name (e.g. `"orchard"` → `"Orchard"`) for display. */
+export function capitalizePool(pool: string): string {
+  return pool ? pool.charAt(0).toUpperCase() + pool.slice(1) : pool;
+}
+
 /** Format zatoshis as a ZEC string with 8 decimal places. */
 export function zatsToZec(zats: number | bigint): string {
   const z = BigInt(zats);
@@ -24,10 +29,28 @@ export function zatsToZec(zats: number | bigint): string {
 
 /** The output fields the assessment reads from a `PcztSummary`. */
 export type AssessableOutput = {
+  pool: string;
   value: number | bigint;
   is_change: boolean;
+  is_ours: boolean;
   verified: boolean;
 };
+
+/**
+ * True iff every output pays one of the user's own addresses — a self-transfer
+ * (e.g. shielding), where nothing leaves the wallet, so the external-payment
+ * amount comparison does not apply and must not raise a mismatch warning.
+ */
+export function isSelfTransfer(outputs: readonly AssessableOutput[]): boolean {
+  return outputs.length > 0 && outputs.every((o) => o.is_ours);
+}
+
+/** Value entering the user's shielded pool: our own non-transparent outputs. */
+export function shieldedInflow(outputs: readonly AssessableOutput[]): bigint {
+  return outputs
+    .filter((o) => o.is_ours && o.pool !== 'transparent')
+    .reduce((acc, o) => acc + BigInt(o.value), 0n);
+}
 
 /** Facts the signing dialog derives from the verified outputs and the site's claim. */
 export type OutputAssessment = {

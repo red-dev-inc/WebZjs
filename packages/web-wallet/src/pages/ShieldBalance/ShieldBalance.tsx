@@ -47,7 +47,13 @@ export function ShieldBalance(): React.JSX.Element {
 
   const handleShieldBalance = () => {
     setShieldStatus(ShieldStatus.SHIELDING);
-    handlePcztShieldTransaction(1, addresses.unifiedAddress, unshieldedBalance.toString());
+    // Pass the amount in ZEC (converted once) — the snap parses signDetails.amount as
+    // ZEC, so passing the raw zatoshi count here read as 1 ZEC = 100,000,000 ZEC.
+    handlePcztShieldTransaction(
+      1,
+      addresses.unifiedAddress,
+      zatsToZec(unshieldedBalance).toFixed(8),
+    );
   }
 
   const isMinimalShieldAmount = useMemo(()=>{

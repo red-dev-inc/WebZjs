@@ -14,11 +14,18 @@ import {
   pczt_sign,
   Pczt,
 } from '@zcashcommunitygrants/webzjs-keys';
-import { getSeed, getActiveDerivationVersion } from '../utils/getSeed';
-import { SignPcztParams } from 'src/types';
+import type { SignPcztParams } from 'src/types';
+
 import { NETWORK } from '../config';
+import { getSeed, getActiveDerivationVersion } from '../utils/getSeed';
 import { classifyMigration } from '../utils/migrationDecision';
-import { assessOutputs, zatsToZec } from '../utils/pcztDisplay';
+import {
+  assessOutputs,
+  capitalizePool,
+  isSelfTransfer,
+  shieldedInflow,
+  zatsToZec,
+} from '../utils/pcztDisplay';
 
 /**
  * A single output recovered from a PCZT by `pczt_describe`. Mirrors
@@ -42,6 +49,7 @@ type PcztOutputSummary = {
  */
 type MigrationSummary = {
   amount: number | bigint;
+  source_pool: string;
   to_self: boolean;
   is_clean_path_a: boolean;
 };
@@ -109,6 +117,12 @@ export async function signPczt(
     signDetails.amount,
   );
 
+  // A self-transfer (e.g. shielding) moves funds only within the user's own wallet:
+  // every output is ours, so nothing leaves and the external-payment amount check
+  // does not apply. Show the value entering the shielded pool instead of warning.
+  const selfTransfer = isSelfTransfer(summary.outputs);
+  const shieldedIntoWallet = shieldedInflow(summary.outputs);
+
   // Show the full user-entered address (verified in the core to pay the real receiver)
   // so the user can compare it with who they meant to pay.
   const verifiedSection = summary.outputs.flatMap((o) => {
@@ -143,26 +157,26 @@ export async function signPczt(
     <Box>
       <Heading>Migrate to Ironwood</Heading>
       <Text>
-        Moving <Bold>{`${zatsToZec(migration.amount)} ZEC`}</Bold> from your Orchard
-        balance into the Ironwood pool.
+        Moving <Bold>{`${zatsToZec(migration.amount)} ZEC`}</Bold> from your{' '}
+        {capitalizePool(migration.source_pool)} balance into the Ironwood pool.
       </Text>
       <Text>
-        ⚠ <Bold>This amount will be revealed publicly on-chain.</Bold> Crossing the
-        pool boundary exposes the transfer amount; approving is your consent to make
-        it public.
+        ⚠ <Bold>This amount will be revealed publicly on-chain.</Bold> Crossing
+        the pool boundary exposes the transfer amount; approving is your consent
+        to make it public.
       </Text>
       {migrationClass === 'clean-self' ? (
         <Text>✓ Destination is your own wallet (self-migration).</Text>
       ) : migrationClass === 'not-self' ? (
         <Text>
           ⚠ <Bold>WARNING: this does NOT migrate to your own wallet.</Bold> The
-          Ironwood funds go to another address. Do not approve unless you intend to
-          send them away.
+          Ironwood funds go to another address. Do not approve unless you intend
+          to send them away.
         </Text>
       ) : (
         <Text>
-          ⚠ <Bold>WARNING: this is not a clean self-migration.</Bold> Besides the
-          migration to your own wallet, this transaction carries additional
+          ⚠ <Bold>WARNING: this is not a clean self-migration.</Bold> Besides
+          the migration to your own wallet, this transaction carries additional
           payments. Check every "Pays:" line above and do not approve unless you
           intend them.
         </Text>
@@ -175,16 +189,26 @@ export async function signPczt(
 
   const content = (
     <Box>
-      <Heading>{migration ? 'Migrate Zcash to Ironwood' : 'Sign Zcash transaction'}</Heading>
+      <Heading>
+        {migration ? 'Migrate Zcash to Ironwood' : 'Sign Zcash transaction'}
+      </Heading>
       <Text>Origin: {origin}</Text>
       <Divider />
       {migrationSection}
       <Heading>Verified from the PCZT</Heading>
       {verifiedSection}
-      <Text>
-        Total sent: <Bold>{`${zatsToZec(verifiedOutgoing)} ZEC`}</Bold> · Fee:{' '}
-        <Bold>{`${zatsToZec(summary.fee)} ZEC`}</Bold>
-      </Text>
+      {selfTransfer ? (
+        <Text>
+          Into your shielded pool:{' '}
+          <Bold>{`${zatsToZec(shieldedIntoWallet)} ZEC`}</Bold> · Fee:{' '}
+          <Bold>{`${zatsToZec(summary.fee)} ZEC`}</Bold>
+        </Text>
+      ) : (
+        <Text>
+          Total sent: <Bold>{`${zatsToZec(verifiedOutgoing)} ZEC`}</Bold> · Fee:{' '}
+          <Bold>{`${zatsToZec(summary.fee)} ZEC`}</Bold>
+        </Text>
+      )}
       <Text>
         Expires at block: <Bold>{String(summary.expiry_height)}</Bold>
       </Text>
@@ -192,26 +216,38 @@ export async function signPczt(
         Compare each "Pays" address above with the address you intended to pay.
       </Text>
       <Divider />
-      <Heading>Requested by site</Heading>
-      <Text>Amount: {`${signDetails.amount} ZEC`}</Text>
-      {!amountMatches ? (
-        <Text>
-          ⚠ <Bold>WARNING</Bold>: the site requested {signDetails.amount} ZEC but
-          the PCZT actually sends {zatsToZec(verifiedOutgoing)} ZEC. Do not
-          approve unless you trust this.
-        </Text>
+      {selfTransfer ? (
+        <Box>
+          <Heading>Stays in your wallet</Heading>
+          <Text>
+            Every output pays your own wallet — no funds leave to another party.
+            This is a self-transfer, such as shielding.
+          </Text>
+        </Box>
       ) : (
-        <Text> </Text>
-      )}
-      {multiplePayments ? (
-        <Text>
-          ⚠ <Bold>WARNING</Bold>: this transaction has{' '}
-          {String(recipientOutputs.length)} separate payments, but the site
-          described a single recipient. Check every "Pays:" line above — funds may
-          be going somewhere you did not intend.
-        </Text>
-      ) : (
-        <Text> </Text>
+        <Box>
+          <Heading>Requested by site</Heading>
+          <Text>Amount: {`${signDetails.amount} ZEC`}</Text>
+          {!amountMatches ? (
+            <Text>
+              ⚠ <Bold>WARNING</Bold>: the site requested {signDetails.amount}{' '}
+              ZEC but the PCZT actually sends {zatsToZec(verifiedOutgoing)} ZEC.
+              Do not approve unless you trust this.
+            </Text>
+          ) : (
+            <Text> </Text>
+          )}
+          {multiplePayments ? (
+            <Text>
+              ⚠ <Bold>WARNING</Bold>: this transaction has{' '}
+              {String(recipientOutputs.length)} separate payments, but the site
+              described a single recipient. Check every "Pays:" line above —
+              funds may be going somewhere you did not intend.
+            </Text>
+          ) : (
+            <Text> </Text>
+          )}
+        </Box>
       )}
       <Divider />
       <Text>Raw PCZT</Text>

@@ -3,6 +3,9 @@ import { describe, it, expect } from '@jest/globals';
 import {
   zecToZats,
   zatsToZec,
+  capitalizePool,
+  isSelfTransfer,
+  shieldedInflow,
   assessOutputs,
   type AssessableOutput,
 } from './pcztDisplay';
@@ -63,13 +66,17 @@ describe('zecToZats', () => {
 
 describe('assessOutputs', () => {
   const recipient = (value: bigint, verified = true): AssessableOutput => ({
+    pool: 'orchard',
     value,
     is_change: false,
+    is_ours: false,
     verified,
   });
   const change = (value: bigint): AssessableOutput => ({
+    pool: 'orchard',
     value,
     is_change: true,
+    is_ours: true,
     verified: true,
   });
 
@@ -111,5 +118,42 @@ describe('assessOutputs', () => {
     expect(a.verifiedOutgoing).toBe(0n);
     expect(a.recipientCount).toBe(0);
     expect(a.amountMatches).toBe(true);
+  });
+});
+
+describe('capitalizePool', () => {
+  it('capitalizes a pool name for display', () => {
+    expect(capitalizePool('orchard')).toBe('Orchard');
+    expect(capitalizePool('sapling')).toBe('Sapling');
+    expect(capitalizePool('')).toBe('');
+  });
+});
+
+describe('isSelfTransfer and shieldedInflow', () => {
+  const out = (
+    pool: string,
+    value: bigint,
+    is_ours: boolean,
+    is_change = false,
+  ): AssessableOutput => ({ pool, value, is_change, is_ours, verified: true });
+
+  it('is a self-transfer when every output is ours (e.g. shielding)', () => {
+    // Transparent input shielded into our own orchard note, with transparent change to us.
+    const outputs = [
+      out('orchard', 100_000n, true),
+      out('transparent', 5_000n, true, true),
+    ];
+    expect(isSelfTransfer(outputs)).toBe(true);
+    // Only the value entering the shielded pool counts, not transparent change.
+    expect(shieldedInflow(outputs)).toBe(100_000n);
+  });
+
+  it('is not a self-transfer when any output leaves to a third party', () => {
+    const outputs = [out('orchard', 100_000n, false), out('orchard', 5_000n, true)];
+    expect(isSelfTransfer(outputs)).toBe(false);
+  });
+
+  it('is not a self-transfer for an empty output set', () => {
+    expect(isSelfTransfer([])).toBe(false);
   });
 });

@@ -435,6 +435,7 @@ fn analyze_orchard_like_bundle(
     ofvk: Option<&OrchardFvk>,
     outputs: &mut Vec<PcztOutputSummary>,
     total_in: &mut u64,
+    pool_in: &mut u64,
     total_out: &mut u64,
     foreign_input: &mut bool,
     value_missing: &mut bool,
@@ -482,6 +483,7 @@ fn analyze_orchard_like_bundle(
             Some(v) => {
                 if is_ours {
                     *total_in = total_in.saturating_add(v);
+                    *pool_in = pool_in.saturating_add(v);
                 } else {
                     *foreign_input = true;
                 }
@@ -614,7 +616,13 @@ fn transparent_addr_is_ours(
 /// gate signing — [`pczt_validate_inner`] already enforces the hard safety
 /// invariants (spends are ours, value balances / turnstile identity holds, every
 /// output is commitment-bound, fee is sane) for migrations as for any PCZT.
-fn detect_migration(outputs: &[PcztOutputSummary]) -> Option<MigrationSummary> {
+fn detect_migration(
+    outputs: &[PcztOutputSummary],
+    orchard_in: u64,
+    sapling_in: u64,
+    transparent_in: u64,
+    ironwood_in: u64,
+) -> Option<MigrationSummary> {
     let ironwood: Vec<&PcztOutputSummary> = outputs
         .iter()
         .filter(|o| o.pool == pool::IRONWOOD)
@@ -622,8 +630,19 @@ fn detect_migration(outputs: &[PcztOutputSummary]) -> Option<MigrationSummary> {
     if ironwood.is_empty() {
         return None;
     }
+    // A migration moves value *into* Ironwood from another pool; a (future)
+    // Ironwood-to-Ironwood payment that nets no new value in is not one.
+    let ironwood_out: u64 = ironwood
+        .iter()
+        .map(|o| o.value)
+        .fold(0, u64::saturating_add);
+    if ironwood_out <= ironwood_in {
+        return None;
+    }
+    // The migrated amount is the value landing in Ironwood, excluding change back to us.
     let amount = ironwood
         .iter()
+        .filter(|o| !o.is_change)
         .map(|o| o.value)
         .fold(0u64, u64::saturating_add);
     // Self-migration iff every Ironwood output pays one of our own addresses.
@@ -635,8 +654,21 @@ fn detect_migration(outputs: &[PcztOutputSummary]) -> Option<MigrationSummary> {
         .filter(|o| o.pool != pool::IRONWOOD)
         .all(|o| o.is_ours);
     let is_clean_path_a = ironwood.len() == 1 && others_all_ours;
+    // Report the real source pool (the one actually being spent), not an assumption.
+    let source_pool = [
+        (pool::ORCHARD, orchard_in),
+        (pool::SAPLING, sapling_in),
+        (pool::TRANSPARENT, transparent_in),
+    ]
+    .into_iter()
+    .max_by_key(|(_, v)| *v)
+    .filter(|(_, v)| *v > 0)
+    .map(|(name, _)| name)
+    .unwrap_or(pool::ORCHARD)
+    .to_string();
     Some(MigrationSummary {
         amount,
+        source_pool,
         to_self,
         is_clean_path_a,
     })
@@ -667,6 +699,12 @@ fn analyze(
     let mut n_sapling_actions: u64 = 0;
     let mut n_tin: u64 = 0;
     let mut n_tout: u64 = 0;
+    // Per-pool input totals, so a migration can report its real source pool and be
+    // recognised only when value actually crosses into Ironwood.
+    let mut orchard_in: u64 = 0;
+    let mut sapling_in: u64 = 0;
+    let mut ironwood_in: u64 = 0;
+    let mut transparent_in: u64 = 0;
 
     // Lifetime fields, read from the global before `Verifier` consumes the PCZT. Lock time is
     // computed via BIP-370, never from the caller (`None` = conflicting requirements → refuse).
@@ -689,6 +727,7 @@ fn analyze(
                 ofvk,
                 &mut outputs,
                 &mut total_in,
+                &mut orchard_in,
                 &mut total_out,
                 &mut foreign_input,
                 &mut value_missing,
@@ -720,6 +759,7 @@ fn analyze(
                 ofvk,
                 &mut outputs,
                 &mut total_in,
+                &mut ironwood_in,
                 &mut total_out,
                 &mut foreign_input,
                 &mut value_missing,
@@ -756,6 +796,7 @@ fn analyze(
                     Some(v) => {
                         if is_ours {
                             total_in = total_in.saturating_add(v);
+                            sapling_in = sapling_in.saturating_add(v);
                         } else {
                             foreign_input = true;
                         }
@@ -862,7 +903,9 @@ fn analyze(
                         transparent_addr_is_ours(&network, tfvk, &addr, input.bip32_derivation())
                     })
                     .unwrap_or(false);
-                if !ours {
+                if ours {
+                    transparent_in = transparent_in.saturating_add(value);
+                } else {
                     foreign_input = true;
                 }
             }
@@ -906,7 +949,13 @@ fn analyze(
     let logical_actions =
         n_tin.max(n_tout) + n_sapling_actions + n_orchard_actions + n_ironwood_actions;
 
-    let migration = detect_migration(&outputs);
+    let migration = detect_migration(
+        &outputs,
+        orchard_in,
+        sapling_in,
+        transparent_in,
+        ironwood_in,
+    );
     let summary = PcztSummary {
         network: match network {
             Network::MainNetwork => "main".into(),
@@ -932,4 +981,54 @@ fn analyze(
         lock_time_undeterminable,
         logical_actions,
     })
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    fn out(pool: &str, value: u64, is_change: bool, is_ours: bool) -> PcztOutputSummary {
+        PcztOutputSummary {
+            pool: pool.into(),
+            value,
+            is_change,
+            is_ours,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn amount_excludes_ironwood_change() {
+        let outputs = vec![
+            out(pool::IRONWOOD, 90_000, false, true), // migrated note
+            out(pool::IRONWOOD, 5_000, true, true),   // change back to us
+        ];
+        let m = detect_migration(&outputs, 100_000, 0, 0, 0).expect("a migration");
+        assert_eq!(
+            m.amount, 90_000,
+            "change must not count toward the migrated amount"
+        );
+        assert!(m.to_self);
+        assert_eq!(m.source_pool, pool::ORCHARD);
+    }
+
+    #[test]
+    fn source_pool_reflects_the_spent_pool() {
+        let outputs = vec![out(pool::IRONWOOD, 50_000, false, true)];
+        let m = detect_migration(&outputs, 0, 60_000, 0, 0).expect("a migration");
+        assert_eq!(m.source_pool, pool::SAPLING);
+    }
+
+    #[test]
+    fn no_migration_without_net_value_into_ironwood() {
+        // An Ironwood output fully funded from Ironwood input moves no new value in.
+        let outputs = vec![out(pool::IRONWOOD, 40_000, false, true)];
+        assert!(detect_migration(&outputs, 0, 0, 0, 40_000).is_none());
+    }
+
+    #[test]
+    fn no_migration_without_ironwood_outputs() {
+        let outputs = vec![out(pool::ORCHARD, 10_000, false, false)];
+        assert!(detect_migration(&outputs, 20_000, 0, 0, 0).is_none());
+    }
 }

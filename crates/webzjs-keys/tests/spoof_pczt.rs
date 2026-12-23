@@ -611,21 +611,12 @@ fn ironwood_payment_is_described_and_accepted() {
         "the Ironwood output must be commitment-bound (verified)"
     );
 
-    // Path-A migration recognition: this PCZT moves value into Ironwood, so it
-    // must be flagged as a migration for the migrated amount. This fixture pays the
-    // bridge (a FOREIGN address), so `to_self` must be false — the red-flag path the
-    // consent dialog warns loudly about.
-    let migration = summary
-        .migration
-        .as_ref()
-        .expect("a PCZT with an Ironwood output must be recognised as a migration");
-    assert_eq!(
-        migration.amount, 90_000,
-        "the migration amount must equal the Ironwood output value"
-    );
+    // Spending an Ironwood note to pay within the Ironwood pool keeps value in one
+    // pool, so it is NOT a migration (which moves value in from another pool). It is
+    // shown as an ordinary payment — the bridge recipient above is surfaced and verified.
     assert!(
-        !migration.to_self,
-        "migrating to the bridge (a foreign address) must NOT be flagged as self-migration"
+        summary.migration.is_none(),
+        "an Ironwood-to-Ironwood payment must not be recognised as a migration"
     );
 
     let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
@@ -634,7 +625,7 @@ fn ironwood_payment_is_described_and_accepted() {
         result.is_ok(),
         "a balanced Ironwood spend under our key must validate"
     );
-    verdict("Ironwood output is described + verified; migration to a FOREIGN address flagged (to_self=false)");
+    verdict("Ironwood-to-Ironwood payment is described + verified, and NOT misclassified as a migration");
 }
 
 /// A real Orchard→Ironwood migration whose Ironwood output pays an ATTACKER, not us.
@@ -721,6 +712,10 @@ fn turnstile_migration_end_to_end() {
         .as_ref()
         .expect("a cross-pool Orchard→Ironwood tx must be recognised as a migration");
     assert_eq!(m.amount, 90_000);
+    assert_eq!(
+        m.source_pool, "orchard",
+        "the value is drawn from the Orchard pool that is spent"
+    );
     assert!(
         m.to_self,
         "migrating to our own address is a self-migration"

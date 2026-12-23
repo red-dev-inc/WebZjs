@@ -56,8 +56,12 @@ pub struct PcztOutputSummary {
 /// warning) instead of the generic send view. All values in zatoshis.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationSummary {
-    /// Total value moving into the Ironwood pool (the migrated amount).
+    /// Net value moving into the Ironwood pool (the migrated amount), excluding
+    /// any Ironwood output that is change back to us.
     pub amount: u64,
+    /// The pool the migrated value is drawn from (e.g. `"orchard"`), recovered from
+    /// the spends rather than assumed, so the dialog can state the real source.
+    pub source_pool: String,
     /// `true` iff every Ironwood output pays one of our own addresses
     /// (self-migration). `false` is a hard red flag: the "migration" would send
     /// funds to someone else — the dialog MUST warn loudly.
