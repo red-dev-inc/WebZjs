@@ -74,3 +74,16 @@ jobs:
       # the native fmt/clippy jobs never exercise.
       - name: Check production wasm feature set
         run: cargo check -p webzjs-wallet --no-default-features --features="wasm-parallel,no-bundler" --target=wasm32-unknown-unknown -Z build-std="panic_abort,std"
+
+  vendored-tonic-web-wasm-client:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/install-rust-toolchain
+
+      # The vendored crate is excluded from the workspace, so `--all` does not reach it.
+      - name: Test the vendored tonic-web-wasm-client
+        run: cargo test --locked -p tonic-web-wasm-client
