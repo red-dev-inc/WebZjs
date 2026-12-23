@@ -159,6 +159,44 @@ fn set_orchard_like_user_addresses(
     updated.expect("set user_address").finish()
 }
 
+/// Stamp spend 0's ZIP-32 derivation (m/32'/coin'/0') onto the action holding our real
+/// Orchard/Ironwood spend, so the signer recognises and signs it.
+fn stamp_orchard_like_spend_derivation(
+    pczt: pczt::Pczt,
+    spend_action: usize,
+    seed: &[u8; 32],
+    ironwood: bool,
+) -> pczt::Pczt {
+    let seed_fp = SeedFingerprint::from_seed(seed).expect("seed fingerprint");
+    let coin_type = Network::TestNetwork.network_type().coin_type();
+    let mut derivation = Some(
+        orchard::pczt::Zip32Derivation::parse(
+            seed_fp.to_bytes(),
+            vec![32 | HARDENED, coin_type | HARDENED, HARDENED],
+        )
+        .expect("valid orchard zip32 derivation"),
+    );
+    let updater = Updater::new(pczt);
+    let updated = if ironwood {
+        updater.update_ironwood_with(|mut up| {
+            up.update_action_with(spend_action, |mut a| {
+                a.set_spend_zip32_derivation(derivation.take().expect("spend stamped once"));
+                Ok(())
+            })?;
+            Ok(())
+        })
+    } else {
+        updater.update_orchard_with(|mut up| {
+            up.update_action_with(spend_action, |mut a| {
+                a.set_spend_zip32_derivation(derivation.take().expect("spend stamped once"));
+                Ok(())
+            })?;
+            Ok(())
+        })
+    };
+    updated.expect("set spend zip32_derivation").finish()
+}
+
 /// Nonzero `expiry_height` so honest fixtures pass the expiry gate (any nonzero value works).
 const FIXTURE_EXPIRY_HEIGHT: u32 = 3_000_040;
 
@@ -175,6 +213,7 @@ fn make_orchard_pczt(
         outputs,
         FIXTURE_EXPIRY_HEIGHT,
         0,
+        None,
     )
 }
 
@@ -187,6 +226,7 @@ fn make_orchard_pczt_lifetime(
     outputs: &[(Option<OutgoingViewingKey>, Address, u64)],
     expiry_height: u32,
     lock_time: u32,
+    spend_seed: Option<&[u8; 32]>,
 ) -> pczt::Pczt {
     let note = make_note(rng, spend_fvk, spend_value);
     let cmx: ExtractedNoteCommitment = note.commitment().into();
@@ -234,7 +274,17 @@ fn make_orchard_pczt_lifetime(
         ironwood: None,
     };
     let pczt = Creator::build_from_parts(parts).expect("build_from_parts (V5 is PCZT-compatible)");
-    set_orchard_like_user_addresses(pczt, &meta, outputs, false)
+    let pczt = set_orchard_like_user_addresses(pczt, &meta, outputs, false);
+    match spend_seed {
+        Some(seed) => stamp_orchard_like_spend_derivation(
+            pczt,
+            meta.spend_action_index(0)
+                .expect("the single spend has an action"),
+            seed,
+            false,
+        ),
+        None => pczt,
+    }
 }
 
 /// Build an Ironwood-only (NU6.3, v6) PCZT spending one V3 note under `spend_fvk`
@@ -247,6 +297,7 @@ fn make_ironwood_pczt(
     spend_fvk: &FullViewingKey,
     spend_value: u64,
     outputs: &[(Option<OutgoingViewingKey>, Address, u64)],
+    spend_seed: Option<&[u8; 32]>,
 ) -> pczt::Pczt {
     let note = make_note_versioned(rng, spend_fvk, spend_value, orchard::note::NoteVersion::V3);
     let cmx: ExtractedNoteCommitment = note.commitment().into();
@@ -290,7 +341,17 @@ fn make_ironwood_pczt(
         ironwood: Some(bundle),
     };
     let pczt = Creator::build_from_parts(parts).expect("build_from_parts (ironwood-only V6)");
-    set_orchard_like_user_addresses(pczt, &meta, outputs, true)
+    let pczt = set_orchard_like_user_addresses(pczt, &meta, outputs, true);
+    match spend_seed {
+        Some(seed) => stamp_orchard_like_spend_derivation(
+            pczt,
+            meta.spend_action_index(0)
+                .expect("the single spend has an action"),
+            seed,
+            true,
+        ),
+        None => pczt,
+    }
 }
 
 /// Build a **turnstile** Path-A migration PCZT (NU6.3, v6) — the real migration
@@ -307,6 +368,7 @@ fn make_turnstile_migration_pczt(
     out_ovk: Option<OutgoingViewingKey>,
     out_addr: Address,
     out_value: u64,
+    spend_seed: Option<&[u8; 32]>,
 ) -> pczt::Pczt {
     // --- Orchard side: spend one of our notes, no output. ---
     let note = make_note(rng, spend_fvk, spend_value); // V2 Orchard note
@@ -324,7 +386,7 @@ fn make_turnstile_migration_pczt(
     orchard_builder
         .add_spend(spend_fvk.clone(), note, path)
         .expect("add_spend");
-    let (orchard_bundle, _) = orchard_builder
+    let (orchard_bundle, orchard_meta) = orchard_builder
         .build_for_pczt(&mut *rng)
         .expect("orchard build_for_pczt");
 
@@ -359,7 +421,18 @@ fn make_turnstile_migration_pczt(
         orchard: Some(orchard_bundle),
         ironwood: Some(iw_bundle),
     };
-    Creator::build_from_parts(parts).expect("build_from_parts (turnstile v6)")
+    let pczt = Creator::build_from_parts(parts).expect("build_from_parts (turnstile v6)");
+    match spend_seed {
+        Some(seed) => stamp_orchard_like_spend_derivation(
+            pczt,
+            orchard_meta
+                .spend_action_index(0)
+                .expect("the single orchard spend has an action"),
+            seed,
+            false,
+        ),
+        None => pczt,
+    }
 }
 
 /// Hardened-derivation flag for raw BIP-32 path components.
@@ -762,7 +835,7 @@ fn generate_fixtures() {
 
     // honest_bridge_deposit: spend 100_000 of ours → pay bridge 50_000, change
     // 40_000 back to our internal address, leaving a 10_000 ZIP-317 fee.
-    let honest = make_orchard_pczt(
+    let honest = make_orchard_pczt_lifetime(
         &mut rng,
         &our,
         100_000,
@@ -770,6 +843,9 @@ fn generate_fixtures() {
             (Some(our_ext_ovk.clone()), bridge_addr, 50_000),
             (Some(our_int_ovk.clone()), our_change_addr, 40_000),
         ],
+        FIXTURE_EXPIRY_HEIGHT,
+        0,
+        Some(OUR_SEED),
     );
     write_fixture("honest_bridge_deposit", &honest);
 
@@ -886,6 +962,7 @@ fn generate_fixtures() {
         &our,
         100_000,
         &[(Some(our_ext_ovk.clone()), bridge_addr, 90_000)],
+        Some(OUR_SEED),
     );
     write_fixture("honest_ironwood", &honest_iw);
 
@@ -900,6 +977,7 @@ fn generate_fixtures() {
         Some(our_ext_ovk.clone()),
         attacker_addr,
         90_000,
+        None,
     );
     write_fixture("migration_to_foreign", &migration_to_foreign);
 
@@ -915,6 +993,7 @@ fn generate_fixtures() {
         Some(our_ext_ovk.clone()),
         our_ext_addr,
         90_000,
+        Some(OUR_SEED),
     );
     write_fixture("turnstile_migration", &turnstile);
 
@@ -1074,6 +1153,7 @@ fn generate_fixtures() {
         &[(Some(our_ext_ovk.clone()), bridge_addr, 90_000)],
         0,
         0,
+        None,
     );
     write_fixture("expiry_disabled", &expiry_disabled);
 
@@ -1085,6 +1165,7 @@ fn generate_fixtures() {
         &[(Some(our_ext_ovk.clone()), bridge_addr, 90_000)],
         FIXTURE_EXPIRY_HEIGHT,
         500_000,
+        None,
     );
     write_fixture("future_lock_time", &future_lock_time);
 

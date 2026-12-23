@@ -740,8 +740,8 @@ fn turnstile_migration_end_to_end() {
     verdict("full Orchard→Ironwood migration: in/out/fee correct, self-migration, ACCEPTED");
 }
 
-/// The sign gate must accept a well-formed migration: `pczt_sign_inner` signs the Orchard
-/// spend and the Ironwood output together — the migration signing path, previously untested.
+/// The sign gate must accept a well-formed migration: `pczt_sign_inner` collects and signs the
+/// migration's Orchard spend (the Ironwood side is output-only, so there is no Ironwood spend).
 #[test]
 fn sign_accepts_a_turnstile_migration() {
     case(
@@ -755,7 +755,25 @@ fn sign_accepts_a_turnstile_migration() {
         our_seed_fp(),
     ))
     .expect("the validation gate must not reject a well-formed migration");
-    verdict("a clean turnstile migration signs — sign_orchard + sign_ironwood exercised");
+    verdict("a clean turnstile migration signs — its Orchard spend is signed");
+}
+
+/// An Ironwood-pool spend must sign: `pczt_sign_inner` collects the Ironwood action and drives
+/// sign_ironwood — the Ironwood spend-authorization path.
+#[test]
+fn sign_accepts_an_ironwood_pczt() {
+    case(
+        "sign_accepts_an_ironwood_pczt",
+        "the signer is called on an honest Ironwood-pool payment",
+    );
+    block_on(pczt_sign_inner(
+        Network::TestNetwork,
+        load_pczt("honest_ironwood"),
+        our_usk(),
+        our_seed_fp(),
+    ))
+    .expect("the signer must sign an honest Ironwood spend");
+    verdict("an honest Ironwood payment signs — sign_ironwood exercised");
 }
 
 /// The bridge's transparent address (external/0), encoded exactly as

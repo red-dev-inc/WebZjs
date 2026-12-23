@@ -52,7 +52,8 @@ bip32 = { version = "0.6", default-features = false, features = ["alloc"] }
 
 ## gRPC Web dependencies
 prost = { version = "0.14", default-features = false }
-tonic = { version = "0.14", default-features = false }
+# Pinned: tonic releases later than 0.14.3 fail against the vendored tonic-web-wasm-client.
+tonic = { version = "=0.14.3", default-features = false }
 
 
 # Used in Native tests
