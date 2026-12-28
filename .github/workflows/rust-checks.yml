@@ -74,3 +74,19 @@ jobs:
       # the native fmt/clippy jobs never exercise.
       - name: Check production wasm feature set
         run: cargo check -p webzjs-wallet --no-default-features --features="wasm-parallel,no-bundler" --target=wasm32-unknown-unknown -Z build-std="panic_abort,std"
+
+  no-threads:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/install-rust-toolchain
+
+      - name: Check the no-threads feature graph
+        run: ./scripts/check-no-threads.sh
+
+      - name: Type-check the no-threads flavour for wasm32
+        working-directory: crates/webzjs-wallet
+        run: RUSTFLAGS="" cargo check --lib --target wasm32-unknown-unknown --no-default-features --features "wasm no-threads"
