@@ -4,6 +4,7 @@ import {
   classifySweepStatus,
   MigrationPreflightFacts,
 } from './migrationPreflight';
+import { SHIELDING_THRESHOLD_ZATS } from '../config/constants';
 
 // A clean state that would pass every guard; tests flip one field at a time.
 const ready: MigrationPreflightFacts = {
@@ -39,13 +40,34 @@ describe('evaluateMigrationPreflight', () => {
     expect(r.error).toMatch(/still confirming/i);
   });
 
-  it('blocks when transparent funds exist (would stay in the legacy account)', () => {
+  it('allows but warns when a tiny (unshieldable) transparent residual exists', () => {
     const r = evaluateMigrationPreflight({ ...ready, unshieldedBalance: 1 });
-    expect(r.allowed).toBe(false);
-    expect(r.error).toMatch(/transparent/i);
+    expect(r.allowed).toBe(true);
+    expect(r.shieldFirst).toBe(false);
+    expect(r.warning).toMatch(/transparent|legacy/i);
   });
 
-  it('blocks when there is no shielded balance to move', () => {
+  it('shields first when the transparent balance is above the shielding threshold', () => {
+    const r = evaluateMigrationPreflight({
+      ...ready,
+      unshieldedBalance: 50_000,
+    });
+    expect(r.allowed).toBe(true);
+    expect(r.shieldFirst).toBe(true);
+    expect(r.warning).toBeNull();
+  });
+
+  it('shields first even when there is no shielded balance yet', () => {
+    const r = evaluateMigrationPreflight({
+      ...ready,
+      unshieldedBalance: 50_000,
+      shieldedBalance: 0,
+    });
+    expect(r.allowed).toBe(true);
+    expect(r.shieldFirst).toBe(true);
+  });
+
+  it('blocks when there is no shielded balance and nothing worth shielding', () => {
     const r = evaluateMigrationPreflight({ ...ready, shieldedBalance: 0 });
     expect(r.allowed).toBe(false);
     expect(r.error).toMatch(/no shielded balance/i);
@@ -53,6 +75,16 @@ describe('evaluateMigrationPreflight', () => {
 
   it('treats a negative shielded balance as nothing to migrate', () => {
     const r = evaluateMigrationPreflight({ ...ready, shieldedBalance: -5 });
+    expect(r.allowed).toBe(false);
+    expect(r.error).toMatch(/no shielded balance/i);
+  });
+
+  it('blocks a tiny residual with no shielded balance (nothing to sweep)', () => {
+    const r = evaluateMigrationPreflight({
+      ...ready,
+      unshieldedBalance: 1,
+      shieldedBalance: 0,
+    });
     expect(r.allowed).toBe(false);
     expect(r.error).toMatch(/no shielded balance/i);
   });
@@ -76,13 +108,14 @@ describe('evaluateMigrationPreflight', () => {
     expect(r.error).toMatch(/still confirming/i);
   });
 
-  it('reports transparent funds before the no-shielded-balance guard', () => {
+  it('shields first (above threshold) regardless of a zero shielded balance', () => {
     const r = evaluateMigrationPreflight({
       ...ready,
-      unshieldedBalance: 5,
+      unshieldedBalance: SHIELDING_THRESHOLD_ZATS + 1,
       shieldedBalance: 0,
     });
-    expect(r.error).toMatch(/transparent/i);
+    expect(r.allowed).toBe(true);
+    expect(r.shieldFirst).toBe(true);
   });
 });
 

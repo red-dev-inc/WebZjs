@@ -6,7 +6,7 @@
   "source": "index.html",
   "scripts": {
     "dev": "node server.js",
-    "build": "rm -rf dist && parcel build index.html --dist-dir dist",
+    "build": "rm -rf dist && parcel build index.html --dist-dir dist && node scripts/inject-csp.js",
     "test": "vitest run",
     "test:watch": "vitest"
   },

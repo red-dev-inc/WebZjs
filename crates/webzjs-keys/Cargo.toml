@@ -35,6 +35,7 @@ pczt = { workspace = true, default-features = false, features = [
     "tx-extractor",
 ] }
 orchard = { version = "0.16", default-features = false }
+zeroize = "1"
 wasm-bindgen-futures = "0.4.43"
 serde.workspace = true
 serde-wasm-bindgen.workspace = true

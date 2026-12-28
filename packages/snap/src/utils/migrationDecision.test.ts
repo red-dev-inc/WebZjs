@@ -5,6 +5,7 @@ import {
   assessMigrationSweep,
   type ActiveSweepOutput,
   type PortableSweepOutput,
+  type PortableReceivers,
 } from './migrationDecision';
 
 describe('classifyMigration', () => {
@@ -36,49 +37,84 @@ describe('classifyMigration', () => {
 });
 
 describe('assessMigrationSweep', () => {
-  const active = (value: bigint, is_change: boolean): ActiveSweepOutput => ({
+  const V2: PortableReceivers = {
+    orchard: 'u1orchardv2',
+    sapling: 'u1saplingv2',
+    transparent: null,
+  };
+  // A shielded payment to the portable account's own orchard receiver.
+  const toV2 = (value: bigint): ActiveSweepOutput => ({
+    pool: 'orchard',
+    recipient: V2.orchard,
     value,
-    is_change,
+    is_change: false,
   });
   const v2 = (is_ours: boolean): PortableSweepOutput => ({ is_ours });
 
-  it('sums payments to the portable account and skips change to self', () => {
-    const { sweptToPortable } = assessMigrationSweep(
-      [active(90_000n, false), active(10_000n, true)],
+  it('sums shielded payments to the portable account and reports the pool', () => {
+    const { sweptToPortable, destinationPools } = assessMigrationSweep(
+      [toV2(90_000n), toV2(10_000n)],
       [v2(true), v2(true)],
-    );
-    // The change output is skipped even though it is also owned by the signer.
-    expect(sweptToPortable).toBe(90_000n);
-  });
-
-  it('sums multiple payments to the portable account', () => {
-    const { sweptToPortable } = assessMigrationSweep(
-      [active(90_000n, false), active(10_000n, false)],
-      [v2(true), v2(true)],
+      V2,
     );
     expect(sweptToPortable).toBe(100_000n);
+    expect(destinationPools).toEqual(['orchard']);
   });
 
-  it('refuses an output that is neither change nor a payment to the portable account', () => {
-    // A swapped destination: the origin routed value to an address the Snap does not own.
+  it('rejects a transparent output (receiver the portable wallet may not monitor)', () => {
+    const transparentOut: ActiveSweepOutput = {
+      pool: 'transparent',
+      recipient: 't1something',
+      value: 90_000n,
+      is_change: false,
+    };
     expect(() =>
-      assessMigrationSweep([active(90_000n, false)], [v2(false)]),
+      assessMigrationSweep([transparentOut], [v2(true)], V2),
+    ).toThrow(/transparent/i);
+  });
+
+  it('rejects change back to the legacy account (an honest sweep has none)', () => {
+    const changeOut: ActiveSweepOutput = {
+      pool: 'orchard',
+      recipient: null,
+      value: 10_000n,
+      is_change: true,
+    };
+    expect(() =>
+      assessMigrationSweep(
+        [toV2(90_000n), changeOut],
+        [v2(true), v2(true)],
+        V2,
+      ),
+    ).toThrow(/change/i);
+  });
+
+  it('rejects a foreign recipient not owned by the portable account', () => {
+    expect(() =>
+      assessMigrationSweep([toV2(90_000n)], [v2(false)], V2),
     ).toThrow(/NOT your/i);
+  });
+
+  it('rejects a payment to a different portable receiver than the derived one', () => {
+    // Owned by v2 but a different diversified receiver than the Snap derived.
+    const otherReceiver: ActiveSweepOutput = {
+      pool: 'orchard',
+      recipient: 'u1orchard-OTHER-diversifier',
+      value: 90_000n,
+      is_change: false,
+    };
+    expect(() => assessMigrationSweep([otherReceiver], [v2(true)], V2)).toThrow(
+      /NOT your/i,
+    );
   });
 
   it('refuses when the two descriptions are misaligned', () => {
     expect(() =>
-      assessMigrationSweep(
-        [active(90_000n, false), active(10_000n, false)],
-        [v2(true)],
-      ),
+      assessMigrationSweep([toV2(90_000n), toV2(10_000n)], [v2(true)], V2),
     ).toThrow(/inconsistent/i);
   });
 
-  it('refuses when nothing is swept to the portable account', () => {
-    expect(() =>
-      assessMigrationSweep([active(50_000n, true)], [v2(true)]),
-    ).toThrow(/moves nothing/i);
-    expect(() => assessMigrationSweep([], [])).toThrow(/moves nothing/i);
+  it('refuses when there is nothing to sweep', () => {
+    expect(() => assessMigrationSweep([], [], V2)).toThrow(/moves nothing/i);
   });
 });

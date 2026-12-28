@@ -310,17 +310,82 @@ impl Body for ResponseBody {
             } else if self.finished_stream {
                 // A trailers-only response carries its status in the HTTP headers and has an empty
                 // body: the stream legitimately ends before any frame header.
-                if self.trailers_only
-                    && self.state == ReadState::CompressionFlag
-                    && self.buf.is_empty()
-                    && self.incomplete_data.is_empty()
-                {
+                if is_clean_trailers_only_eos(
+                    self.trailers_only,
+                    self.state,
+                    self.buf.is_empty(),
+                    self.incomplete_data.is_empty(),
+                ) {
                     return Poll::Ready(None);
                 }
                 // If stream is finished but data is not finished return error
                 return Poll::Ready(Some(Err(Error::MalformedResponse)));
             }
         }
+    }
+}
+
+/// Whether a finished stream with nothing buffered is a legitimate end-of-stream rather than a
+/// truncated message. True only for a trailers-only response (grpc-status in the HTTP headers,
+/// empty body); its status is read from the headers, so an error status still surfaces. Any other
+/// early end (a partial frame, or a non-trailers-only empty body) stays `MalformedResponse`.
+fn is_clean_trailers_only_eos(
+    trailers_only: bool,
+    state: ReadState,
+    buf_empty: bool,
+    incomplete_empty: bool,
+) -> bool {
+    trailers_only && state == ReadState::CompressionFlag && buf_empty && incomplete_empty
+}
+
+#[cfg(test)]
+mod trailers_only_tests {
+    use super::{is_clean_trailers_only_eos, ReadState};
+
+    #[test]
+    fn trailers_only_empty_body_ends_cleanly() {
+        // grpc-status in the headers (any code, including a non-zero error) with an empty body:
+        // the body ends cleanly so tonic reads the status — errors included — from the headers.
+        assert!(is_clean_trailers_only_eos(
+            true,
+            ReadState::CompressionFlag,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn non_trailers_only_empty_body_is_malformed() {
+        // An ordinary response that ends before any frame header is a truncated message.
+        assert!(!is_clean_trailers_only_eos(
+            false,
+            ReadState::CompressionFlag,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn partial_data_is_malformed_even_when_trailers_only() {
+        // Buffered or mid-frame bytes mean a real (truncated) frame, not a clean trailers-only end.
+        assert!(!is_clean_trailers_only_eos(
+            true,
+            ReadState::CompressionFlag,
+            false,
+            true
+        ));
+        assert!(!is_clean_trailers_only_eos(
+            true,
+            ReadState::CompressionFlag,
+            true,
+            false
+        ));
+        assert!(!is_clean_trailers_only_eos(
+            true,
+            ReadState::DataLength,
+            true,
+            true
+        ));
     }
 }
 

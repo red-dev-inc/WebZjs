@@ -490,10 +490,10 @@ fn analyze_orchard_like_bundle(
             }
         }
 
-        // The value commitment binds the declared values to what is signed; a
-        // definite mismatch is tampering. Missing `rcv` or values just means we
-        // lean on the nullifier/cmx binds instead.
-        if let Err(orchard::pczt::VerifyError::InvalidValueCommitment) = action.verify_cv_net() {
+        // The value commitment binds the declared values to what is signed. Any failure —
+        // a mismatch, or a missing `rcv`/value that leaves it uncheckable — is a hard reject,
+        // so a hidden value-0 spend can't move real value past the display into the fee.
+        if action.verify_cv_net().is_err() {
             *cv_mismatch = true;
         }
 
@@ -777,7 +777,8 @@ fn analyze(
             n_sapling_actions = bundle.spends().len().max(bundle.outputs().len()) as u64;
 
             for spend in bundle.spends() {
-                if let Err(sapling::pczt::VerifyError::InvalidValueCommitment) = spend.verify_cv() {
+                // Any cv failure (mismatch, or missing rcv/value) is a hard reject.
+                if spend.verify_cv().is_err() {
                     cv_mismatch = true;
                 }
                 // Ours if the nullifier verifies under our external or internal key
@@ -805,8 +806,8 @@ fn analyze(
             }
 
             for output in bundle.outputs() {
-                if let Err(sapling::pczt::VerifyError::InvalidValueCommitment) = output.verify_cv()
-                {
+                // Any cv failure (mismatch, or missing rcv/value) is a hard reject.
+                if output.verify_cv().is_err() {
                     cv_mismatch = true;
                 }
                 match output.value().map(|v| v.inner()) {

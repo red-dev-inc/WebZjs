@@ -10,6 +10,7 @@ import {
   Divider,
 } from '@metamask/snaps-sdk/jsx';
 import { setSyncBlockHeight } from '../utils/setSyncBlockHeight';
+import { mutateSnapState } from '../utils/snapStateLock';
 
 type BirthdayBlockForm = { customBirthdayBlock: string | null };
 
@@ -98,19 +99,13 @@ export async function setBirthdayBlock({
 
   const webWalletSyncStartBlock = setSyncBlockHeight(customBirthdayBlock, latestBlock);
 
-  const existing = await snap.request({
-    method: 'snap_manageState',
-    params: { operation: 'get' },
-  }) as Record<string, unknown> | null;
-
-  await snap.request({
-    method: 'snap_manageState',
-    params: {
-      operation: 'update',
-      // Stored as a string to match the SnapState contract and the web wallet.
-      newState: { ...existing, webWalletSyncStartBlock: String(webWalletSyncStartBlock) },
-    },
-  });
+  // Under the shared state lock so this read-modify-write cannot clobber a concurrent
+  // completeMigration (which would revert the v1 → v2 switch).
+  await mutateSnapState((existing) => ({
+    ...existing,
+    // Stored as a string to match the SnapState contract and the web wallet.
+    webWalletSyncStartBlock: String(webWalletSyncStartBlock),
+  }));
 
   return webWalletSyncStartBlock;
 }

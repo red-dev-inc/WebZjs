@@ -45,6 +45,7 @@
 //!   `cargo test -p webzjs-keys --test gen_fixtures -- --ignored`
 //! See `TESTING_GUIDE.md` at the repo root for a full walkthrough.
 
+use pczt::roles::redactor::Redactor;
 use std::str::FromStr;
 use webzjs_common::{Network, PcztSummary};
 use webzjs_keys::{pczt_describe_inner, pczt_sign_inner, pczt_validate_inner};
@@ -336,6 +337,29 @@ fn hidden_zero_value_output_is_refused() {
         "must be refused specifically via the value-0 commitment check, got: {err}"
     );
     verdict("a value-0 output is no longer skipped — it is commitment-checked and REFUSED");
+}
+
+/// A spend whose value-commitment trapdoor (`rcv`) is stripped leaves the balance uncheckable.
+/// Tolerating that would let a hidden value-0 spend move real funds into the fee past the display,
+/// so a missing trapdoor must be refused — not only an outright value-commitment mismatch.
+#[test]
+fn cleared_value_commitment_trapdoor_is_refused() {
+    case(
+        "cleared_value_commitment_trapdoor_is_refused",
+        "an honest PCZT whose value-commitment trapdoor (rcv) was stripped from an action",
+    );
+    let ufvk = our_ufvk();
+    let tampered = Redactor::new(load_pczt("honest_zero_value_output"))
+        .redact_orchard_with(|mut o| o.redact_action(0, |mut a| a.clear_rcv()))
+        .finish();
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), tampered, &ufvk);
+    narrate_validate(&result);
+    let err = result.expect_err("a stripped value-commitment trapdoor must be refused");
+    assert!(
+        err.to_string().contains("value commitment"),
+        "must be refused via the value-commitment check, got: {err}"
+    );
+    verdict("a missing value-commitment trapdoor is REFUSED (not tolerated as padding)");
 }
 
 /// Minimal executor: `pczt_sign_inner` is `async` but never `.await`s, so one poll completes it (the `Pending` arm panics if that ever changes).

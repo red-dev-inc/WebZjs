@@ -12,16 +12,21 @@ import {
   pczt_describe,
   pczt_validate,
   pczt_sign,
+  decode_address_receivers,
   Pczt,
 } from '@zcashcommunitygrants/webzjs-keys';
+
+import { NETWORK } from '../config';
 import {
   getSeed,
   getActiveDerivationVersion,
   PORTABLE_DERIVATION_VERSION,
 } from '../utils/getSeed';
-import { NETWORK } from '../config';
-import { assessMigrationSweep } from '../utils/migrationDecision';
-import { zatsToZec } from '../utils/pcztDisplay';
+import {
+  assessMigrationSweep,
+  type PortableReceivers,
+} from '../utils/migrationDecision';
+import { capitalizePool, zatsToZec } from '../utils/pcztDisplay';
 
 export type SignMigrationParams = {
   pcztHexTring: string;
@@ -61,7 +66,9 @@ export async function signMigration(
   if (!/^[0-9a-fA-F]+$/.test(pcztHexTring) || pcztHexTring.length % 2 !== 0) {
     throw new Error('pcztHexTring must be valid, even-length hex');
   }
-  const pczt = Pczt.from_bytes(new Uint8Array(Buffer.from(pcztHexTring, 'hex')));
+  const pczt = Pczt.from_bytes(
+    new Uint8Array(Buffer.from(pcztHexTring, 'hex')),
+  );
 
   // Signing key = the account that owns the spent notes (pre-switch this is v1).
   const activeVersion = await getActiveDerivationVersion();
@@ -70,10 +77,19 @@ export async function signMigration(
   const ufvkActive = uskActive.to_unified_full_viewing_key();
   const seedFp = new SeedFingerprint(seedActive);
 
-  // Portable (v2) account — the only permitted destination for the sweep.
+  // Portable (v2) account — the only permitted destination for the sweep. The Snap
+  // derives its address itself (the same one `getPortableAddress` hands the dApp), so the
+  // sweep can be pinned to this account's own receivers rather than any v2-owned address.
   const seedV2 = await getSeed(PORTABLE_DERIVATION_VERSION);
-  const ufvkV2 = new UnifiedSpendingKey(NETWORK, seedV2, 0)
-    .to_unified_full_viewing_key();
+  const ufvkV2 = new UnifiedSpendingKey(
+    NETWORK,
+    seedV2,
+    0,
+  ).to_unified_full_viewing_key();
+  const v2Address = ufvkV2.get_unified_address(NETWORK);
+  const v2Receivers = JSON.parse(
+    decode_address_receivers(NETWORK, v2Address),
+  ) as PortableReceivers;
 
   // --- Layer B: hard gate under the signing key (spends are ours, value
   // balances, fee is sane). Same protection the ordinary signing path applies.
@@ -101,9 +117,14 @@ export async function signMigration(
       }`,
     );
   }
-  // Enforce the destination: every output must be change to the signing account or a
-  // payment to the portable (v2) account; anything else is a swapped destination.
-  const { sweptToPortable } = assessMigrationSweep(active.outputs, v2.outputs);
+  // Enforce the destination: every output must be a shielded payment to the Snap-derived
+  // portable (v2) address, with no change and no transparent output; anything else is a
+  // swapped or unmonitored destination.
+  const { sweptToPortable, destinationPools } = assessMigrationSweep(
+    active.outputs,
+    v2.outputs,
+    v2Receivers,
+  );
 
   const content = (
     <Box>
@@ -111,19 +132,29 @@ export async function signMigration(
       <Text>Origin: {origin}</Text>
       <Divider />
       <Text>
-        ✓ <Bold>Destination verified as your own portable account.</Bold> The Snap
-        derived it and confirmed every payment lands there.
+        ✓ <Bold>Destination verified as your own portable account.</Bold> The
+        Snap derived it and confirmed every payment lands there.
       </Text>
+      <Text>
+        Destination ({destinationPools.map(capitalizePool).join(', ')}):
+      </Text>
+      <Copyable value={v2Address} />
       <Text>
         Moving <Bold>{`${zatsToZec(sweptToPortable)} ZEC`}</Bold> · Fee:{' '}
         <Bold>{`${zatsToZec(active.fee)} ZEC`}</Bold>
+      </Text>
+      <Text>
+        <Bold>Privacy:</Bold> this moves your whole balance in one transaction
+        and may combine funds across Zcash&apos;s shielded pools, so the amount
+        moved can be visible on the public blockchain.
       </Text>
       <Text>
         Expires at block: <Bold>{String(active.expiry_height)}</Bold>
       </Text>
       <Text>
         After you approve, your browser may freeze for a few minutes while the
-        transaction is proved. This is normal — keep the tab open until it finishes.
+        transaction is proved. This is normal — keep the tab open until it
+        finishes.
       </Text>
       <Divider />
       <Text>Raw PCZT</Text>

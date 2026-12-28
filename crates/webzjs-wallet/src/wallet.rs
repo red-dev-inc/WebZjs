@@ -66,9 +66,11 @@ use zip32::fingerprint::SeedFingerprint;
 
 const BATCH_SIZE: u32 = 10000; // Smaller batches = shorter CPU bursts with I/O pauses between them
 
-/// constant that signals what's the minimum transparent balance for proposing a
-/// shielding transaction
-const SHIELDING_THRESHOLD: Zatoshis = Zatoshis::const_from_u64(100000);
+/// Minimum transparent balance for proposing a shielding transaction. Set just above the
+/// ZIP 317 shielding fee (a minimal shield is ~10,000 zat) rather than an arbitrary 100,000,
+/// so small transparent balances can still be shielded instead of being stuck unspendable.
+/// Keep in sync with `SHIELDING_THRESHOLD_ZATS` in the web wallet.
+const SHIELDING_THRESHOLD: Zatoshis = Zatoshis::const_from_u64(20000);
 
 /// # A Zcash wallet
 ///

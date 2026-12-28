@@ -631,6 +631,7 @@ impl WebWallet {
             &db,
             account_id,
             chain_tip_height,
+            self.inner.min_confirmations.untrusted().into(),
             limit.unwrap_or(50),
             offset.unwrap_or(0),
         )

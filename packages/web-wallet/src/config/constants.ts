@@ -16,6 +16,16 @@ export const ZATOSHI_PER_ZEC = 1e8;
 export const RESCAN_INTERVAL = 35000;          // 35s sync interval
 export const NU5_ACTIVATION = 1687104;
 
+// Confirmation policy (ZIP 315 defaults): wait 3 confirmations for our own change and
+// 10 for funds received from others before treating them as spendable or confirmed.
+export const MIN_CONFIRMATIONS_TRUSTED = 3;
+export const MIN_CONFIRMATIONS_UNTRUSTED = 10;
+
+// Minimum transparent balance (zatoshis) that can be shielded — just above the ZIP 317
+// shielding fee. Below it, shielding is not worthwhile and is not offered. MUST match the
+// Rust `SHIELDING_THRESHOLD` in crates/webzjs-wallet/src/wallet.rs.
+export const SHIELDING_THRESHOLD_ZATS = 20000;
+
 // Minimum Snap version; passed to wallet_requestSnaps so an outdated Snap updates on
 // connect instead of failing with "Method not found" on the new RPCs.
 export const REQUIRED_SNAP_VERSION = '1.1.0';

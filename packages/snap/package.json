@@ -22,7 +22,7 @@
     "clean": "rimraf dist",
     "lint": "eslint --color --ext .ts src/",
     "lint:fix": "yarn run lint --fix",
-    "prepublishOnly": "mm-snap manifest",
+    "prepublishOnly": "yarn manifest:prod && mm-snap manifest",
     "serve": "mm-snap serve",
     "start": "yarn manifest:dev && mm-snap watch",
     "dev": "yarn manifest:dev && mm-snap watch",

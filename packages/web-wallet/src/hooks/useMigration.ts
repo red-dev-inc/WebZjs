@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { get, set, del } from 'idb-keyval';
 import { Pczt } from '@zcashcommunitygrants/webzjs-wallet';
 import { provePcztInWorker } from '../workers/proverClient';
@@ -13,10 +13,16 @@ import {
   evaluateMigrationPreflight,
   classifySweepStatus,
 } from '../utils/migrationPreflight';
+import { zatsToZec } from '../utils/zatsToZec';
+import type { AccountBalanceReport } from '../utils/balanceDerivation';
 
 // Key for the txid of a broadcast-but-not-yet-committed migration sweep. Stored in both
 // IndexedDB (fast) and Snap state (durable — survives clearing browser site data).
 const PENDING_MIGRATION_TXID_KEY = 'pendingMigrationTxid';
+
+// Below this (the dust/marginal-fee floor) a note cannot be swept, so a tiny residual is
+// expected and must not block the switch; anything above means spendable funds remain.
+const MIGRATION_DUST_THRESHOLD_ZATS = 5_000;
 
 // How long to wait for the sweep to be mined before giving up (the switch can still
 // be finished later via `finishSwitching`). Poll roughly every 8s. Budget set for
@@ -27,6 +33,8 @@ const MINED_MAX_ATTEMPTS = 120; // ~16 minutes
 export enum MigrationStatus {
   IDLE = 'Idle',
   PREPARING = 'Preparing migration',
+  SHIELDING = 'Shielding transparent funds',
+  AWAITING_SHIELD = 'Waiting for shielded funds to confirm',
   CREATING = 'Building migration transaction',
   SIGNING = 'Signing with your current key',
   PROVING = 'Proving transaction',
@@ -43,6 +51,8 @@ interface IUseMigration {
   finishSwitching: () => Promise<void>;
   migrationStatus: MigrationStatus;
   migrationError: string | null;
+  /** Advisory shown before migrating (e.g. an unshieldable transparent residual). */
+  migrationWarning: string | null;
   /** True if a sweep was broadcast but the switch to v2 hasn't been committed yet. */
   hasPendingMigration: boolean;
 }
@@ -54,7 +64,7 @@ interface IUseMigration {
 export const useMigration = (): IUseMigration => {
   const { state } = useWebZjsContext();
   const invokeSnap = useInvokeSnap();
-  const { flushDbToStore, fullResync } = useWebZjsActions();
+  const { flushDbToStore, fullResync, getAccountData } = useWebZjsActions();
   const { refreshSnapState } = useMetaMaskContext();
   const {
     shieldedBalance,
@@ -69,6 +79,21 @@ export const useMigration = (): IUseMigration => {
   );
   const [migrationError, setMigrationError] = useState<string | null>(null);
   const [hasPendingMigration, setHasPendingMigration] = useState(false);
+
+  // Advisory shown next to the migrate button before the user acts (e.g. an unshieldable
+  // transparent residual that will stay in the legacy account). Derived from the same
+  // preflight the sweep runs, so what the user sees matches what will happen.
+  const migrationWarning = useMemo(
+    () =>
+      evaluateMigrationPreflight({
+        balanceLoading,
+        isCached,
+        totalPending,
+        unshieldedBalance,
+        shieldedBalance,
+      }).warning,
+    [balanceLoading, isCached, totalPending, unshieldedBalance, shieldedBalance],
+  );
 
   // Mirror the pending marker into Snap state so it survives clearing site data (which
   // wipes IndexedDB) and a reload on the same device can still finish the switch.
@@ -182,11 +207,133 @@ export const useMigration = (): IUseMigration => {
     [state.webWallet],
   );
 
+  // Poll until nothing is pending, i.e. the freshly shielded funds have reached the
+  // confirmation depth that makes them spendable — the sweep (which must move everything)
+  // would otherwise fail on the not-yet-spendable note.
+  const waitForNoPending = useCallback(async (): Promise<void> => {
+    if (!state.webWallet) throw new Error('Wallet is not ready.');
+    for (let attempt = 0; attempt < MINED_MAX_ATTEMPTS; attempt++) {
+      try {
+        const summary = await state.webWallet.get_wallet_summary();
+        const report = summary?.account_balances?.[0]?.[1] as
+          | AccountBalanceReport
+          | undefined;
+        const pending =
+          (report?.pending_change || 0) + (report?.pending_spendable || 0);
+        if (report && pending === 0) return;
+      } catch (e) {
+        console.warn('Migration: could not read balance while waiting', e);
+      }
+      await new Promise((r) => setTimeout(r, MINED_POLL_MS));
+    }
+    throw new Error(
+      'Timed out waiting for the shielded funds to confirm. Try migrating again ' +
+        'once your balance shows no pending amount.',
+    );
+  }, [state.webWallet]);
+
+  // Shield the legacy transparent balance into the legacy account's own shielded pool, then
+  // wait until it is mined and spendable. Runs before the sweep so those funds are moved too.
+  const shieldLegacyTransparent = useCallback(
+    async (account: number): Promise<void> => {
+      if (!state.webWallet) throw new Error('Wallet is not ready.');
+      setMigrationStatus(MigrationStatus.SHIELDING);
+
+      const accountData = await getAccountData();
+      const pczt = await state.webWallet.pczt_shield(account);
+
+      // Signed as an ordinary transaction (not the migration RPC): the destination is the
+      // legacy account's own shielded address, not the portable account.
+      const pcztHexTring = Buffer.from(pczt.serialize()).toString('hex');
+      const signedHex = (await invokeSnap({
+        method: 'signPczt',
+        params: {
+          pcztHexTring,
+          signDetails: {
+            recipient: accountData?.unifiedAddress ?? '',
+            amount: zatsToZec(unshieldedBalance).toFixed(8),
+          },
+        },
+      })) as string;
+      const signedPczt = Pczt.from_bytes(
+        new Uint8Array(Buffer.from(signedHex, 'hex')),
+      );
+
+      const provedPczt = Pczt.from_bytes(
+        await provePcztInWorker(signedPczt.serialize()),
+      );
+
+      const outcome = (await state.webWallet.pczt_send(provedPczt)) as {
+        status: string;
+        txid: string;
+        reason?: string;
+      };
+      await flushDbToStore();
+
+      if (outcome.status === 'broadcast_failed') {
+        // Stored and possibly on-chain: rebroadcast (idempotent) rather than abandon it.
+        console.warn('Migration: shield broadcast failed, may be on-chain:', outcome.reason);
+        try {
+          await state.webWallet.rebroadcast_transaction(
+            new Uint8Array(Buffer.from(outcome.txid, 'hex')),
+          );
+        } catch (e) {
+          console.warn('Migration: shield rebroadcast attempt failed:', e);
+        }
+      }
+
+      // Wait for the shield to mine and then for the shielded note to become spendable.
+      setMigrationStatus(MigrationStatus.AWAITING_SHIELD);
+      await waitForSweepMined(account, outcome.txid);
+      await waitForNoPending();
+    },
+    [
+      state.webWallet,
+      invokeSnap,
+      getAccountData,
+      flushDbToStore,
+      unshieldedBalance,
+      waitForSweepMined,
+      waitForNoPending,
+    ],
+  );
+
   /**
    * With the sweep mined, commit the v1 → v2 switch: confirm in the Snap, clear the
    * pending marker, then re-import onto v2 and refresh. Safe to call more than once.
    */
+  // Fresh confirmed shielded balance (sapling + orchard + ironwood, in zatoshis) of the
+  // active legacy account, read straight from the wallet so the pre-switch guard reflects the
+  // current chain state rather than possibly-stale React balance state.
+  const legacySpendableShielded = useCallback(async (): Promise<number> => {
+    if (!state.webWallet) return 0;
+    const summary = await state.webWallet.get_wallet_summary();
+    const report = summary?.account_balances?.[0]?.[1] as
+      | AccountBalanceReport
+      | undefined;
+    if (!report) return 0;
+    return (
+      (report.sapling_balance || 0) +
+      (report.orchard_balance || 0) +
+      (report.ironwood_balance || 0)
+    );
+  }, [state.webWallet]);
+
   const commitSwitch = useCallback(async (): Promise<void> => {
+    // The switch is one-way and afterwards the wallet watches only the portable account, so
+    // confirm the legacy account is actually empty first. The sweep itself refuses to leave
+    // spendable funds behind; this also catches funds that arrived after it was built.
+    const remaining = await legacySpendableShielded();
+    if (remaining > MIGRATION_DUST_THRESHOLD_ZATS) {
+      setMigrationError(
+        `Your legacy account still holds about ${zatsToZec(remaining)} ZEC of spendable ` +
+          'funds. The switch was stopped so they are not hidden — run the migration again ' +
+          'to sweep them before switching.',
+      );
+      setMigrationStatus(MigrationStatus.ERROR);
+      return;
+    }
+
     setMigrationStatus(MigrationStatus.STAMPING);
     const stamped = (await invokeSnap({
       method: 'completeMigration',
@@ -208,7 +355,7 @@ export const useMigration = (): IUseMigration => {
     await fullResync();
     await refreshSnapState();
     setMigrationStatus(MigrationStatus.DONE);
-  }, [invokeSnap, fullResync, refreshSnapState]);
+  }, [invokeSnap, fullResync, refreshSnapState, legacySpendableShielded]);
 
   // Resume an in-flight migration: wait for the recorded sweep to mine, then switch.
   const resume = useCallback(
@@ -287,6 +434,13 @@ export const useMigration = (): IUseMigration => {
 
     try {
       setMigrationStatus(MigrationStatus.PREPARING);
+
+      // Shieldable transparent funds are moved into the legacy shielded pool first, so the
+      // sweep can then carry them to the portable account along with the rest.
+      if (preflight.shieldFirst) {
+        await shieldLegacyTransparent(account);
+      }
+
       // Destination: the portable (v2) account's shielded address.
       const toAddress = (await invokeSnap({
         method: 'getPortableAddress',
@@ -360,6 +514,7 @@ export const useMigration = (): IUseMigration => {
     finishSwitching,
     migrationStatus,
     migrationError,
+    migrationWarning,
     hasPendingMigration,
   };
 };

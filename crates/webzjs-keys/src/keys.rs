@@ -7,6 +7,7 @@ use wasm_bindgen::prelude::*;
 use crate::error::Error;
 use bip0039::{Count, English, Mnemonic};
 use webzjs_common::Network;
+use zeroize::Zeroize;
 use zip32::AccountId;
 
 /// A ZIP32 seed fingerprint. Essentially a Blake2b hash of the seed.
@@ -26,10 +27,12 @@ impl SeedFingerprint {
     /// * `seed` - At least 32 bytes of entry. Care should be taken as to how this is derived
     ///
     #[wasm_bindgen(constructor)]
-    pub fn new(seed: Box<[u8]>) -> Result<SeedFingerprint, Error> {
+    pub fn new(mut seed: Box<[u8]>) -> Result<SeedFingerprint, Error> {
+        let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(&seed);
+        // Wipe this transient copy of the seed before returning (or erroring).
+        seed.zeroize();
         Ok(Self {
-            inner: zip32::fingerprint::SeedFingerprint::from_seed(&seed)
-                .ok_or(Error::SeedFingerprint)?,
+            inner: fingerprint.ok_or(Error::SeedFingerprint)?,
         })
     }
 
@@ -95,15 +98,17 @@ impl UnifiedSpendingKey {
     /// * `hd_index` - [ZIP32](https://zips.z.cash/zip-0032) hierarchical deterministic index of the account
     ///
     #[wasm_bindgen(constructor)]
-    pub fn new(network: &str, seed: Box<[u8]>, hd_index: u32) -> Result<UnifiedSpendingKey, Error> {
+    pub fn new(
+        network: &str,
+        mut seed: Box<[u8]>,
+        hd_index: u32,
+    ) -> Result<UnifiedSpendingKey, Error> {
         let network = Network::from_str(network)?;
-        Ok(Self {
-            inner: zcash_keys::keys::UnifiedSpendingKey::from_seed(
-                &network,
-                &seed,
-                AccountId::try_from(hd_index)?,
-            )?,
-        })
+        let account = AccountId::try_from(hd_index)?;
+        let inner = zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &seed, account);
+        // Wipe this transient copy of the seed before returning (or erroring).
+        seed.zeroize();
+        Ok(Self { inner: inner? })
     }
 
     /// Obtain the UFVK corresponding to this spending key
@@ -182,22 +187,26 @@ impl UnifiedFullViewingKey {
     ///
     pub fn get_transparent_address(&self, network: &str) -> Result<Option<String>, Error> {
         let network = Network::from_str(network)?;
+        // Same request the wallet store uses, so this is the transparent receiver of the
+        // same unified address the wallet derives and monitors (not index 0).
         let (ua, _) = self
             .inner
-            .default_address(zcash_keys::keys::UnifiedAddressRequest::ALLOW_ALL)
+            .default_address(zcash_keys::keys::UnifiedAddressRequest::AllAvailableKeys)
             .map_err(|_| Error::TransparentAddressDerivation)?;
         Ok(ua
             .transparent()
             .map(|addr| zcash_keys::encoding::AddressCodec::encode(addr, &network)))
     }
 
-    /// Default unified (shielded) address for this UFVK, encoded for `network`
-    /// ("main"/"test"). Destination for the v1 → v2 migration sweep.
+    /// Default unified address for this UFVK, encoded for `network` ("main"/"test").
+    /// Destination for the v1 → v2 migration sweep. Uses the first diversifier index that
+    /// supports every receiver the key has (so it always carries a Sapling receiver); this
+    /// matches the wallet store, so the Snap and the wallet derive the identical address.
     pub fn get_unified_address(&self, network: &str) -> Result<String, Error> {
         let network = Network::from_str(network)?;
         let (ua, _) = self
             .inner
-            .default_address(zcash_keys::keys::UnifiedAddressRequest::ALLOW_ALL)
+            .default_address(zcash_keys::keys::UnifiedAddressRequest::AllAvailableKeys)
             .map_err(|_| Error::AddressDerivation)?;
         Ok(ua.encode(&network))
     }
@@ -306,5 +315,44 @@ mod portable_derivation_tests {
             .encode("main")
             .unwrap();
         assert_ne!(v1, v2, "v2 must be a distinct (portable) account from v1");
+    }
+
+    #[test]
+    fn portable_address_matches_wallet_selection_and_always_has_sapling() {
+        use zcash_keys::keys::UnifiedAddressRequest;
+        use zip32::DiversifierIndex;
+
+        let net = webzjs_common::Network::from_str("main").unwrap();
+        let ufvk = |e: [u8; 32]| {
+            let phrase = mnemonic_from_entropy(Box::new(e)).unwrap();
+            let seed = seed_from_mnemonic(&phrase).unwrap();
+            UnifiedSpendingKey::new("main", seed.into_boxed_slice(), 0)
+                .unwrap()
+                .to_unified_full_viewing_key()
+        };
+
+        // Across many seeds (including ones whose diversifier index 0 has no valid Sapling
+        // receiver), the migration destination must always carry a Sapling receiver and must
+        // equal the address the wallet store derives with the same request.
+        let mut saw_nonzero_index = false;
+        for i in 0u8..32 {
+            let key = ufvk([i; 32]);
+            let (ua, di) = key
+                .inner
+                .default_address(UnifiedAddressRequest::AllAvailableKeys)
+                .unwrap();
+            assert!(
+                ua.sapling().is_some(),
+                "portable address must include a Sapling receiver"
+            );
+            assert_eq!(key.get_unified_address("main").unwrap(), ua.encode(&net));
+            if di != DiversifierIndex::new() {
+                saw_nonzero_index = true;
+            }
+        }
+        assert!(
+            saw_nonzero_index,
+            "expected at least one seed whose diversifier index 0 lacks a Sapling receiver"
+        );
     }
 }

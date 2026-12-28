@@ -164,7 +164,9 @@ pub fn find_pending_sent_tx(
     account_id: u32,
     chain_tip_height: Option<u32>,
 ) -> Result<Option<String>, Error> {
-    let history = extract_transaction_history(db, account_id, chain_tip_height, u32::MAX, 0)?;
+    // The untrusted depth only affects how Received entries are classified; this scan inspects
+    // Sent entries, whose Pending/Confirmed status does not depend on it.
+    let history = extract_transaction_history(db, account_id, chain_tip_height, 0, u32::MAX, 0)?;
     Ok(history
         .transactions
         .into_iter()
@@ -179,6 +181,7 @@ pub fn extract_transaction_history(
     db: &MemoryWalletDb<Network>,
     account_id: u32,
     chain_tip_height: Option<u32>,
+    untrusted_confirmations: u32,
     limit: u32,
     offset: u32,
 ) -> Result<TransactionHistoryResponse, Error> {
@@ -328,7 +331,17 @@ pub fn extract_transaction_history(
 
             // Determine status
             let status = match acc.status {
-                Some(TransactionStatus::Mined(_)) => TransactionStatusType::Confirmed,
+                // A received (untrusted) transaction is shown as confirmed only once it reaches
+                // the untrusted confirmation depth; until then it is still settling.
+                Some(TransactionStatus::Mined(_)) => {
+                    if tx_type == TransactionType::Received
+                        && confirmations < untrusted_confirmations
+                    {
+                        TransactionStatusType::Pending
+                    } else {
+                        TransactionStatusType::Confirmed
+                    }
+                }
                 Some(TransactionStatus::NotInMainChain) => {
                     // Expired only strictly past expiry_height: a tx is still mineable at
                     // height == expiry_height, so `<=` would free its notes one block too early.

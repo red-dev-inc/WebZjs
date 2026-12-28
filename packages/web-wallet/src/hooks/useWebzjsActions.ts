@@ -6,7 +6,14 @@ import { useMetaMask } from './snaps/useMetaMask';
 import { useInvokeSnap } from './snaps/useInvokeSnap';
 import { useRequestSnap } from './snaps/useRequestSnap';
 import { SeedFingerprint, WebWallet } from '@zcashcommunitygrants/webzjs-wallet';
-import { NETWORK, LIGHTWALLETD_PROXY, REQUIRED_SNAP_VERSION, NU5_ACTIVATION } from '../config/constants';
+import {
+  NETWORK,
+  LIGHTWALLETD_PROXY,
+  REQUIRED_SNAP_VERSION,
+  NU5_ACTIVATION,
+  MIN_CONFIRMATIONS_TRUSTED,
+  MIN_CONFIRMATIONS_UNTRUSTED,
+} from '../config/constants';
 import { SnapState } from '../types/snap';
 
 // Synchronous guard: prevents triggerRescan from overlapping with fullResync.
@@ -496,7 +503,13 @@ export function useWebZjsActions(): WebzjsActions {
 
       // 3. Create fresh wallet in LOCAL variable — old wallet stays in React state + IndexedDB
       console.info('Full resync: Creating fresh wallet (old wallet preserved as fallback)');
-      const freshWallet = new WebWallet(NETWORK, LIGHTWALLETD_PROXY, 1, 1, null);
+      const freshWallet = new WebWallet(
+        NETWORK,
+        LIGHTWALLETD_PROXY,
+        MIN_CONFIRMATIONS_TRUSTED,
+        MIN_CONFIRMATIONS_UNTRUSTED,
+        null,
+      );
 
       // 4. Re-import the account with retry (makes GetTreeState gRPC call)
       console.info(`Full resync: Re-importing account with birthday ${birthdayBlock}`);

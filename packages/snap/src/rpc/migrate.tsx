@@ -1,5 +1,6 @@
 import { UnifiedSpendingKey } from '@zcashcommunitygrants/webzjs-keys';
 import { getSeed, PORTABLE_DERIVATION_VERSION } from '../utils/getSeed';
+import { mutateSnapState } from '../utils/snapStateLock';
 import { Box, Bold, Divider, Heading, Text } from '@metamask/snaps-sdk/jsx';
 import { NETWORK } from '../config';
 
@@ -66,6 +67,11 @@ export async function completeMigration(origin: string): Promise<boolean> {
             recovery phrase you can export.
           </Text>
           <Text>
+            Your previous (legacy) addresses can still receive funds. Anything sent
+            to them after the switch stays in the legacy account and must be
+            recovered separately.
+          </Text>
+          <Text>
             <Bold>Do not confirm if the migration transaction has not been sent.</Bold>
           </Text>
         </Box>
@@ -77,21 +83,12 @@ export async function completeMigration(origin: string): Promise<boolean> {
     return false;
   }
 
-  const existing = (await snap.request({
-    method: 'snap_manageState',
-    params: { operation: 'get' },
-  })) as Record<string, unknown> | null;
-
-  await snap.request({
-    method: 'snap_manageState',
-    params: {
-      operation: 'update',
-      newState: {
-        ...existing,
-        derivationVersion: PORTABLE_DERIVATION_VERSION,
-      },
-    },
-  });
+  // Under the shared state lock so a concurrent setSnapState/setBirthdayBlock cannot read the
+  // pre-switch state and later overwrite this derivationVersion back to the legacy value.
+  await mutateSnapState((existing) => ({
+    ...existing,
+    derivationVersion: PORTABLE_DERIVATION_VERSION,
+  }));
 
   return true;
 }

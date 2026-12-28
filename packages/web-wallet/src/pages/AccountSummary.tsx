@@ -53,6 +53,7 @@ function AccountSummary() {
     finishSwitching,
     migrationStatus,
     migrationError,
+    migrationWarning,
     hasPendingMigration,
   } = useMigration();
 
@@ -207,6 +208,11 @@ function AccountSummary() {
             your funds to a new portable account to get a recovery phrase you can
             import anywhere. This sends a transaction you approve in MetaMask.
           </div>
+          <div className="text-[#595959] text-xs font-inter">
+            Privacy note: this moves your whole balance in one transaction and
+            may combine funds across Zcash&apos;s shielded pools, so the amount
+            moved can be visible on the public blockchain.
+          </div>
           {hasPendingMigration ? (
             <>
               <div className="text-amber-700 text-sm font-inter">
@@ -223,15 +229,22 @@ function AccountSummary() {
               </button>
             </>
           ) : (
-            <button
-              onClick={handleMigrate}
-              disabled={migrationInProgress}
-              className="self-start px-4 py-2 bg-black text-white rounded-lg text-sm font-medium disabled:opacity-50"
-            >
-              {migrationInProgress
-                ? migrationStatus
-                : 'Move funds to portable account'}
-            </button>
+            <>
+              {migrationWarning && !migrationInProgress && (
+                <div className="text-amber-700 text-sm font-inter">
+                  {migrationWarning}
+                </div>
+              )}
+              <button
+                onClick={handleMigrate}
+                disabled={migrationInProgress}
+                className="self-start px-4 py-2 bg-black text-white rounded-lg text-sm font-medium disabled:opacity-50"
+              >
+                {migrationInProgress
+                  ? migrationStatus
+                  : 'Move funds to portable account'}
+              </button>
+            </>
           )}
           {migrationStatus === MigrationStatus.DONE && (
             <div className="text-green-700 text-sm font-inter">

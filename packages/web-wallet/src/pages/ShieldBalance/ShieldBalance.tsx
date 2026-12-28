@@ -3,6 +3,7 @@ import { ZcashYellowPNG } from '../../assets';
 import PageHeading from '../../components/PageHeading/PageHeading';
 import useBalance from '../../hooks/useBalance';
 import { zatsToZec } from '../../utils';
+import { SHIELDING_THRESHOLD_ZATS } from '../../config/constants';
 import Button from 'src/components/Button/Button';
 import { useWebZjsActions } from 'src/hooks';
 import { usePczt } from 'src/hooks/usePCZT';
@@ -56,13 +57,12 @@ export function ShieldBalance(): React.JSX.Element {
     );
   }
 
-  const isMinimalShieldAmount = useMemo(()=>{
-    // Need at least 0.001 ZEC + fee buffer (0.0015 ZEC total minimum)
-    // This accounts for the transaction fee which is deducted from the balance
-    const MINIMUM_SHIELD_AMOUNT = 100000; // 0.001 ZEC
-    const FEE_BUFFER = 50000; // 0.0005 ZEC conservative fee estimate
-    return unshieldedBalance > (MINIMUM_SHIELD_AMOUNT + FEE_BUFFER);
-  },[unshieldedBalance])
+  const isMinimalShieldAmount = useMemo(() => {
+    // Enable exactly when pczt_shield would accept it — the same threshold the wallet uses,
+    // with no extra buffer, so there is no balance range that the button blocks but the
+    // wallet would shield.
+    return unshieldedBalance > SHIELDING_THRESHOLD_ZATS;
+  }, [unshieldedBalance]);
 
   return (
     <div className="flex flex-col w-full">

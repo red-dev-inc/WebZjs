@@ -7,7 +7,12 @@ import initWebzJSWallet, {
   WebWallet,
   Pczt,
 } from '@zcashcommunitygrants/webzjs-wallet';
-import { NETWORK, LIGHTWALLETD_PROXY } from '../config/constants';
+import {
+  NETWORK,
+  LIGHTWALLETD_PROXY,
+  MIN_CONFIRMATIONS_TRUSTED,
+  MIN_CONFIRMATIONS_UNTRUSTED,
+} from '../config/constants';
 
 interface ProveRequest {
   id: number;
@@ -26,7 +31,13 @@ function getProver(): Promise<WebWallet> {
     proverPromise = (async () => {
       await initWebzJSWallet();
       await initThreadPool(navigator.hardwareConcurrency || 4);
-      return new WebWallet(NETWORK, LIGHTWALLETD_PROXY, 1, 1, null);
+      return new WebWallet(
+        NETWORK,
+        LIGHTWALLETD_PROXY,
+        MIN_CONFIRMATIONS_TRUSTED,
+        MIN_CONFIRMATIONS_UNTRUSTED,
+        null,
+      );
     })();
   }
   return proverPromise;
