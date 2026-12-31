@@ -2,10 +2,9 @@
 
 **Prepared for:** Least Authority
 **Date:** 30 December 2026
-**Codebase:** redbridge WebZjs fork (Snap, web wallet, and `webzjs-*` crates) at commit
-`23583681f6bb942891ebc5b2383b9ebdd2d18b2f` (branch `feat/nu7-portable-keys`), which contains the
-recovery code and the vendored `wasm_thread`; store fork `zcash_client_memory` at pinned rev
-`3dd43f9`.
+**Codebase:** redbridge WebZjs fork (Snap, web wallet, and `webzjs-*` crates) on branch
+`feat/nu7-portable-keys`, including the recovery code and the vendored `wasm_thread`; store fork
+`zcash_client_memory` at pinned rev `3dd43f9`.
 **Audit baseline:** LA reviewed WebZjs `9ad0a58` and `zcash_client_memory` `b4c8f0d`.
 
 This report consolidates the entire remediation: every original audit finding (A-E, 1-13), the
