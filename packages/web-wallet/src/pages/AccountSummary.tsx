@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { zatsToZec } from '../utils';
 import { CoinsSvg, ShieldDividedSvg, ShieldSvg } from '../assets';
 import useBalance from '../hooks/useBalance';
@@ -9,6 +9,7 @@ import { useMetaMaskContext } from 'src/context/MetamaskContext';
 import { useWebZjsActions } from '../hooks/useWebzjsActions';
 import { useInvokeSnap } from '../hooks/snaps/useInvokeSnap';
 import { useMigration, MigrationStatus } from '../hooks/useMigration';
+import LegacyRecoveryBanner from '../components/LegacyRecoveryBanner';
 
 interface BalanceCard {
   name: string;
@@ -21,11 +22,33 @@ function AccountSummary() {
   const { pendingTxs } = usePendingTransactions();
   const { state } = useWebZjsContext();
   const { snapState, installedSnap } = useMetaMaskContext();
-  const { fullResync } = useWebZjsActions();
+  const { fullResync, conservativeRescan, rehydrateUncertainRecovery } =
+    useWebZjsActions();
   const invokeSnap = useInvokeSnap();
   const [exporting, setExporting] = useState(false);
   const [rebroadcasting, setRebroadcasting] = useState<string | null>(null);
   const [rebroadcastMsg, setRebroadcastMsg] = useState<string | null>(null);
+  const [rescanning, setRescanning] = useState(false);
+
+  // Restore the ambiguous-recovery offer from durable storage after a reload (the wallet then loads
+  // from stored bytes without re-running the recovery decision). Once per mount.
+  const rehydratedRef = useRef(false);
+  useEffect(() => {
+    if (rehydratedRef.current || !state.webWallet) return;
+    rehydratedRef.current = true;
+    void rehydrateUncertainRecovery();
+  }, [state.webWallet, rehydrateUncertainRecovery]);
+
+  const handleConservativeRescan = async () => {
+    setRescanning(true);
+    try {
+      await conservativeRescan();
+    } catch (e) {
+      console.error('Conservative rescan failed:', e);
+    } finally {
+      setRescanning(false);
+    }
+  };
 
   // Resend a pending tx by txid. Idempotent — cannot create a second payment.
   const handleRebroadcast = async (txid: string) => {
@@ -63,7 +86,9 @@ function AccountSummary() {
   const migrationInProgress =
     migrationStatus !== MigrationStatus.IDLE &&
     migrationStatus !== MigrationStatus.DONE &&
-    migrationStatus !== MigrationStatus.ERROR;
+    migrationStatus !== MigrationStatus.ERROR &&
+    // A mined partial sweep is not "in progress": the user must start a fresh follow-up sweep.
+    migrationStatus !== MigrationStatus.PARTIAL_SWEEP;
 
   const handleMigrate = async () => {
     const ok = window.confirm(
@@ -198,7 +223,74 @@ function AccountSummary() {
           {exporting ? 'Opening MetaMask…' : 'Export Zcash keys'}
         </button>
       </div>
-      {onLegacyDerivation && installedSnap && (
+      {/* Legacy recovery applies only once the browser is genuinely on the portable account —
+          i.e. v2 AND no switch still being finished (a committed-but-unfinished switch still shows
+          the legacy wallet, so recovery would run against the wrong account). */}
+      <LegacyRecoveryBanner
+        enabled={!onLegacyDerivation && !hasPendingMigration && !!installedSnap}
+      />
+
+      {/* Ambiguous returning-vs-new wallet: nothing indicated prior use, so scanning started at the
+          chain tip. Offer a conservative full-history rescan so a returning user's earlier funds
+          aren't missed, without forcing a slow scan on a genuinely new wallet. */}
+      {state.uncertainRecovery && installedSnap && (
+        <div className="w-full p-6 bg-white rounded-xl border border-[#afafaf] flex flex-col gap-3">
+          <div className="text-black text-lg font-semibold font-inter">
+            Have you used this wallet before?
+          </div>
+          <div className="text-amber-700 text-sm font-inter">
+            We found no local history for this wallet, so syncing started from
+            the latest block. If you&apos;ve used it before on another device or
+            browser, scan the full history to recover your earlier funds. This
+            can take a while.
+          </div>
+          <button
+            onClick={handleConservativeRescan}
+            disabled={rescanning || state.syncInProgress}
+            className="self-start px-4 py-2 bg-black text-white rounded-lg text-sm font-medium disabled:opacity-50"
+          >
+            {rescanning ? 'Scanning full history…' : 'Scan full history'}
+          </button>
+        </div>
+      )}
+
+      {/* Finishing an in-flight switch. Shown independently of the legacy prompt: once the Snap
+          flips to v2 the prompt is hidden, which would otherwise strand a switch whose browser
+          rebuild never finished. */}
+      {hasPendingMigration && installedSnap && (
+        <div className="w-full p-6 bg-white rounded-xl border border-[#afafaf] flex flex-col gap-3">
+          <div className="text-black text-lg font-semibold font-inter">
+            Finish switching to your portable account
+          </div>
+          <div className="text-amber-700 text-sm font-inter">
+            Your funds were already sent to your portable account, but the
+            switch wasn&apos;t finished. Complete it below — do not migrate
+            again. Until it finishes, the balance and addresses shown may still
+            be your legacy account&apos;s, so finish switching before receiving
+            new funds.
+          </div>
+          <button
+            onClick={handleFinishSwitching}
+            disabled={migrationInProgress}
+            className="self-start px-4 py-2 bg-black text-white rounded-lg text-sm font-medium disabled:opacity-50"
+          >
+            {migrationInProgress ? migrationStatus : 'Finish switching'}
+          </button>
+          {migrationStatus === MigrationStatus.DONE && (
+            <div className="text-green-700 text-sm font-inter">
+              Migration complete — your funds are now in your portable account.
+            </div>
+          )}
+          {migrationError && (
+            <div className="text-red-600 text-sm font-inter">
+              {migrationError}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Initial upgrade offer: only while still on the legacy account and nothing already in flight. */}
+      {onLegacyDerivation && installedSnap && !hasPendingMigration && (
         <div className="w-full p-6 bg-white rounded-xl border border-[#afafaf] flex flex-col gap-3">
           <div className="text-black text-lg font-semibold font-inter">
             Upgrade to a portable Zcash account
@@ -213,39 +305,20 @@ function AccountSummary() {
             may combine funds across Zcash&apos;s shielded pools, so the amount
             moved can be visible on the public blockchain.
           </div>
-          {hasPendingMigration ? (
-            <>
-              <div className="text-amber-700 text-sm font-inter">
-                Your funds were already sent to your portable account, but the
-                switch wasn&apos;t finished. Complete it below — do not migrate
-                again.
-              </div>
-              <button
-                onClick={handleFinishSwitching}
-                disabled={migrationInProgress}
-                className="self-start px-4 py-2 bg-black text-white rounded-lg text-sm font-medium disabled:opacity-50"
-              >
-                {migrationInProgress ? migrationStatus : 'Finish switching'}
-              </button>
-            </>
-          ) : (
-            <>
-              {migrationWarning && !migrationInProgress && (
-                <div className="text-amber-700 text-sm font-inter">
-                  {migrationWarning}
-                </div>
-              )}
-              <button
-                onClick={handleMigrate}
-                disabled={migrationInProgress}
-                className="self-start px-4 py-2 bg-black text-white rounded-lg text-sm font-medium disabled:opacity-50"
-              >
-                {migrationInProgress
-                  ? migrationStatus
-                  : 'Move funds to portable account'}
-              </button>
-            </>
+          {migrationWarning && !migrationInProgress && (
+            <div className="text-amber-700 text-sm font-inter">
+              {migrationWarning}
+            </div>
           )}
+          <button
+            onClick={handleMigrate}
+            disabled={migrationInProgress}
+            className="self-start px-4 py-2 bg-black text-white rounded-lg text-sm font-medium disabled:opacity-50"
+          >
+            {migrationInProgress
+              ? migrationStatus
+              : 'Move funds to portable account'}
+          </button>
           {migrationStatus === MigrationStatus.DONE && (
             <div className="text-green-700 text-sm font-inter">
               Migration complete — your funds are now in your portable account.

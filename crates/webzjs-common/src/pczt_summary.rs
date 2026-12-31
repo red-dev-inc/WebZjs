@@ -85,6 +85,13 @@ pub struct PcztSummary {
     pub total_out: u64,
     /// Fee = `total_in - total_out`.
     pub fee: u64,
+    /// Value spent from each pool under this user's key — the per-source breakdown of
+    /// `total_in`, so a consolidation can disclose exactly what is drawn from where. A pool not
+    /// spent from is `0`. (Sapling/Orchard/Ironwood are shielded; transparent is already public.)
+    pub sapling_in: u64,
+    pub orchard_in: u64,
+    pub ironwood_in: u64,
+    pub transparent_in: u64,
     /// Block height the tx expires at; `0` (never expires) is refused, nonzero is displayed.
     pub expiry_height: u32,
     /// Committed nLockTime computed in-core from the PCZT; webzjs sets `0`, nonzero is refused.

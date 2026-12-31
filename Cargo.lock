@@ -778,7 +778,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1708,7 +1708,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2368,7 +2368,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2756,7 +2756,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3420,7 +3420,6 @@ dependencies = [
 [[package]]
 name = "wasm_thread"
 version = "0.3.0"
-source = "git+https://github.com/ec2/wasm_thread?rev=9e432077948d927d49373d1d039c23447d3648df#9e432077948d927d49373d1d039c23447d3648df"
 dependencies = [
  "async-std",
  "futures",
@@ -3473,6 +3472,7 @@ dependencies = [
  "bip32",
  "getrandom 0.2.17",
  "getrandom 0.4.3",
+ "hex",
  "js-sys",
  "orchard",
  "pczt",
@@ -3834,7 +3834,7 @@ dependencies = [
 [[package]]
 name = "zcash_client_memory"
 version = "0.0.0"
-source = "git+https://github.com/red-dev-inc/zcash_client_memory?rev=b4c8f0d33c65c5bab4155ddeba4f201ea2d28c43#b4c8f0d33c65c5bab4155ddeba4f201ea2d28c43"
+source = "git+https://github.com/red-dev-inc/zcash_client_memory?rev=3dd43f92346a5275a4b88d66f9b269d7ab42f768#3dd43f92346a5275a4b88d66f9b269d7ab42f768"
 dependencies = [
  "async-trait",
  "bip32",

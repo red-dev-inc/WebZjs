@@ -23,6 +23,7 @@ import {
   assessOutputs,
   capitalizePool,
   isSelfTransfer,
+  selfTransferClaimMatches,
   shieldedInflow,
   zatsToZec,
 } from '../utils/pcztDisplay';
@@ -112,16 +113,20 @@ export async function signPczt(
   // payment can match the claimed total while routing value to an attacker, so the
   // recipient count is checked too, not just the aggregate amount.
   const recipientOutputs = summary.outputs.filter((o) => !o.is_change);
-  const { verifiedOutgoing, amountMatches, multiplePayments } = assessOutputs(
-    summary.outputs,
-    signDetails.amount,
-  );
+  const { verifiedOutgoing, claimedZats, amountMatches, multiplePayments } =
+    assessOutputs(summary.outputs, signDetails.amount);
 
   // A self-transfer (e.g. shielding) moves funds only within the user's own wallet:
   // every output is ours, so nothing leaves and the external-payment amount check
-  // does not apply. Show the value entering the shielded pool instead of warning.
+  // does not apply. Show the value entering the shielded pool, and still check the
+  // site's claim against that verified inflow so a grossly wrong amount is flagged.
   const selfTransfer = isSelfTransfer(summary.outputs);
   const shieldedIntoWallet = shieldedInflow(summary.outputs);
+  const selfTransferClaimOk = selfTransferClaimMatches(
+    shieldedIntoWallet,
+    claimedZats,
+    BigInt(summary.fee),
+  );
 
   // Show the full user-entered address (verified in the core to pay the real receiver)
   // so the user can compare it with who they meant to pay.
@@ -223,6 +228,20 @@ export async function signPczt(
             Every output pays your own wallet — no funds leave to another party.
             This is a self-transfer, such as shielding.
           </Text>
+          <Text>
+            The site described this as{' '}
+            <Bold>{`${signDetails.amount} ZEC`}</Bold>. Approve only if you
+            meant a self-transfer, not a payment to someone else.
+          </Text>
+          {!selfTransferClaimOk ? (
+            <Text>
+              ⚠ <Bold>WARNING</Bold>: the site requested {signDetails.amount}{' '}
+              ZEC but the PCZT moves {zatsToZec(shieldedIntoWallet)} ZEC into
+              your shielded pool. Do not approve unless you trust this.
+            </Text>
+          ) : (
+            <Text> </Text>
+          )}
         </Box>
       ) : (
         <Box>

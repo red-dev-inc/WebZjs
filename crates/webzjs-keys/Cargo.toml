@@ -19,6 +19,7 @@ webzjs-common = { path = "../webzjs-common" }
 js-sys.workspace = true
 thiserror.workspace = true
 wasm-bindgen.workspace = true
+hex.workspace = true
 zcash_primitives = { workspace = true, features = ["transparent-inputs"] }
 zcash_keys.workspace = true
 zcash_protocol.workspace = true

@@ -9,7 +9,8 @@ const indexPath = path.join(__dirname, '../dist/index.html');
 
 // Keep `connect-src` in sync with MAINNET_PROXY in src/config/constants.ts, and `style-src`/
 // `font-src` with the Google Fonts @import in src/styles/index.css. `script-src` needs
-// 'wasm-unsafe-eval' for the WebAssembly wallet; `worker-src blob:` for the prover worker.
+// 'wasm-unsafe-eval' for the WebAssembly wallet; the vendored eval-free wasm_thread lets us omit
+// 'unsafe-eval'. `worker-src blob:` for the prover worker.
 const CSP = [
   "default-src 'self'",
   "base-uri 'self'",

@@ -110,7 +110,20 @@ pub enum PcztSendOutcome {
 /// network already has (or mined) it — success, not failure. Only valid on rebroadcast, not first send.
 fn tx_already_known(reason: &str) -> bool {
     let r = reason.to_ascii_lowercase();
-    r.contains("already") || r.contains("duplicate")
+    // A double-spend conflict ("inputs already spent") also says "already" but does NOT identify
+    // this tx as accepted — exclude spend/conflict/missing wording so it stays a failure.
+    if r.contains("spent") || r.contains("conflict") || r.contains("missing") {
+        return false;
+    }
+    // Require wording that specifically places THIS tx in the mempool or chain, not a bare
+    // "already"/"duplicate", which could describe an unrelated rejection.
+    let names_this_tx = r.contains("mempool")
+        || r.contains("memory pool")
+        || r.contains("block chain")
+        || r.contains("blockchain")
+        || r.contains("already known")
+        || r.contains("txn-already");
+    (r.contains("already") || r.contains("duplicate")) && names_this_tx
 }
 
 pub struct Wallet<W, T> {
@@ -1058,7 +1071,8 @@ mod pczt_send_outcome_tests {
         for r in [
             "tx already in mempool",
             "txn-already-known",
-            "Duplicate transaction",
+            "txn-already-in-mempool",
+            "transaction already in the memory pool",
             "already in block chain",
         ] {
             assert!(tx_already_known(r), "should treat as already-known: {r}");
@@ -1067,6 +1081,13 @@ mod pczt_send_outcome_tests {
             "temporary failure, please try again",
             "insufficient fee",
             "",
+            // Generic wording with no mempool/chain context must NOT be read as acceptance.
+            "Duplicate transaction",
+            "already rejected",
+            // A conflicting double-spend: our inputs are gone, but THIS tx was not accepted.
+            "inputs already spent",
+            "txn-mempool-conflict",
+            "missing or spent inputs",
         ] {
             assert!(!tx_already_known(r), "must NOT treat as already-known: {r}");
         }

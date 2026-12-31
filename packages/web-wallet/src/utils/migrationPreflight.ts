@@ -26,6 +26,8 @@ export interface MigrationPreflightResult {
   shieldFirst: boolean;
   /** Advisory to show before proceeding (e.g. an unshieldable residual); null when none. */
   warning: string | null;
+  /** True when the account is empty: switch straight to v2 with no sweep transaction. */
+  emptySwitch: boolean;
 }
 
 // Decide whether a v1 -> v2 sweep may proceed. Order matters: each earlier condition
@@ -33,7 +35,7 @@ export interface MigrationPreflightResult {
 export function evaluateMigrationPreflight(
   f: MigrationPreflightFacts,
 ): MigrationPreflightResult {
-  const base = { shieldFirst: false, warning: null };
+  const base = { shieldFirst: false, warning: null, emptySwitch: false };
   if (f.balanceLoading || f.isCached) {
     return {
       ...base,
@@ -58,6 +60,18 @@ export function evaluateMigrationPreflight(
   const transparentResidual = f.unshieldedBalance > 0 && !transparentShieldable;
 
   if (f.shieldedBalance <= 0 && !transparentShieldable) {
+    // Nothing shielded and nothing shieldable. If the account is exactly empty, flip straight to v2
+    // with no sweep (a first-time user never has to receive-then-sweep just to get portable keys). A
+    // sub-threshold transparent residual, or a negative/garbage reading, is not empty: refuse as before.
+    if (f.shieldedBalance === 0 && f.unshieldedBalance === 0) {
+      return {
+        allowed: true,
+        error: null,
+        shieldFirst: false,
+        warning: null,
+        emptySwitch: true,
+      };
+    }
     return {
       ...base,
       allowed: false,
@@ -67,7 +81,13 @@ export function evaluateMigrationPreflight(
 
   if (transparentShieldable) {
     // Shielding runs first, then the sweep moves the now-shielded funds.
-    return { allowed: true, error: null, shieldFirst: true, warning: null };
+    return {
+      allowed: true,
+      error: null,
+      shieldFirst: true,
+      warning: null,
+      emptySwitch: false,
+    };
   }
 
   if (transparentResidual) {
@@ -75,6 +95,7 @@ export function evaluateMigrationPreflight(
       allowed: true,
       error: null,
       shieldFirst: false,
+      emptySwitch: false,
       warning:
         `A small transparent balance (${zatsToZec(f.unshieldedBalance).toFixed(8)} ZEC) ` +
         'is below the amount that can be shielded, so it will remain in your legacy ' +
@@ -83,6 +104,25 @@ export function evaluateMigrationPreflight(
   }
 
   return { allowed: true, error: null, ...base };
+}
+
+/**
+ * What to do once the recorded sweep is mined, decided from the legacy account's remaining
+ * confirmed shielded balance:
+ *   - 'commit': nothing spendable left (only dust) — finish the one-way switch.
+ *   - 'partial-sweep': spendable funds remain (a late deposit, or notes that weren't spendable
+ *     when the sweep was built). The mined sweep is done; a fresh follow-up sweep is needed.
+ *   - 'unverifiable': the balance could not be read. Never switch blind — refuse (fail closed).
+ */
+export type PostSweepDecision = 'commit' | 'partial-sweep' | 'unverifiable';
+
+export function classifyPostSweep(
+  remainingShieldedZats: number | null,
+  dustThresholdZats: number,
+): PostSweepDecision {
+  if (remainingShieldedZats === null) return 'unverifiable';
+  if (remainingShieldedZats > dustThresholdZats) return 'partial-sweep';
+  return 'commit';
 }
 
 /** A transaction-history row as the wallet returns it, narrowed to what the sweep watches. */

@@ -48,7 +48,7 @@
 use pczt::roles::redactor::Redactor;
 use std::str::FromStr;
 use webzjs_common::{Network, PcztSummary};
-use webzjs_keys::{pczt_describe_inner, pczt_sign_inner, pczt_validate_inner};
+use webzjs_keys::{pczt_describe_inner, pczt_sign_inner, pczt_txid_inner, pczt_validate_inner};
 use zcash_keys::address::UnifiedAddress;
 use zcash_keys::encoding::AddressCodec;
 use zcash_transparent::address::TransparentAddress;
@@ -360,6 +360,44 @@ fn cleared_value_commitment_trapdoor_is_refused() {
         "must be refused via the value-commitment check, got: {err}"
     );
     verdict("a missing value-commitment trapdoor is REFUSED (not tolerated as padding)");
+}
+
+/// The canonical txid is recoverable from a PCZT's effecting data alone, is well-formed in the same
+/// 32-byte lowercase-hex shape the wallet reports, and does not change when the PCZT is signed —
+/// across Orchard, Sapling and Ironwood. That sig-independence is what lets the signer bind an
+/// approval to the exact id the untrusted page reports only after it has proved and broadcast.
+#[test]
+fn pczt_txid_is_well_formed_and_unchanged_by_signing() {
+    for name in ["honest_bridge_deposit", "sapling_change", "turnstile_migration"] {
+        let before =
+            pczt_txid_inner(load_pczt(name)).unwrap_or_else(|e| panic!("txid for {name}: {e}"));
+        assert_eq!(before.len(), 64, "{name}: txid must be 32 bytes of hex");
+        assert!(
+            before
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "{name}: txid must be lowercase hex to match the wallet, got {before}"
+        );
+        // Deterministic for a given PCZT.
+        assert_eq!(
+            before,
+            pczt_txid_inner(load_pczt(name)).unwrap(),
+            "{name}: txid must be deterministic"
+        );
+        // Signing adds spend-auth signatures but changes no effecting data, so the id is identical.
+        let signed = block_on(pczt_sign_inner(
+            Network::from_str("test").unwrap(),
+            load_pczt(name),
+            our_usk(),
+            our_seed_fp(),
+        ))
+        .unwrap_or_else(|e| panic!("sign {name}: {e}"));
+        assert_eq!(
+            before,
+            pczt_txid_inner(signed).unwrap(),
+            "{name}: signing must not change the txid"
+        );
+    }
 }
 
 /// Minimal executor: `pczt_sign_inner` is `async` but never `.await`s, so one poll completes it (the `Pending` arm panics if that ever changes).
@@ -1123,6 +1161,69 @@ fn memo_control_chars_are_sanitized() {
         "the (now single-line) text is preserved: {memo:?}"
     );
     verdict("a newline-laden memo is flattened to one line; no forged dialog rows");
+}
+
+/// A non-text (arbitrary-bytes) memo cannot be faithfully shown to the signer. It must be refused
+/// rather than silently displayed as "no memo", so no hidden payload is signed unseen.
+#[test]
+fn binary_memo_is_refused() {
+    case(
+        "binary_memo_is_refused",
+        "a payment whose memo is arbitrary non-text bytes the dialog cannot display",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("binary_memo");
+    line("fixture: binary_memo.pczt (pay bridge 90k with a ZIP-302 arbitrary-bytes memo)");
+
+    // describe does not refuse; it simply shows no memo row for the output.
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    let paid = summary
+        .outputs
+        .iter()
+        .find(|o| o.value == 90_000)
+        .expect("the payment output");
+    assert!(
+        paid.memo.is_none(),
+        "a non-text memo must not be surfaced as display text, got: {:?}",
+        paid.memo
+    );
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    let err = result.expect_err("a non-text memo must be refused");
+    assert!(
+        format!("{err:?}").contains("memo"),
+        "refusal must cite the undisplayable memo, got: {err:?}"
+    );
+    verdict("a non-text memo is REFUSED, never signed as a hidden payload");
+}
+
+/// A text memo longer than the display cap must be surfaced marked as truncated, so the signer
+/// knows they are not seeing the whole thing — it is never silently cut.
+#[test]
+fn long_memo_is_marked_truncated() {
+    case(
+        "long_memo_is_marked_truncated",
+        "a 300-character text memo exceeding the dialog display cap",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("long_memo");
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt, &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    let paid = summary
+        .outputs
+        .iter()
+        .find(|o| o.value == 90_000)
+        .expect("the payment output");
+    let memo = paid.memo.as_deref().expect("memo present");
+    assert!(
+        memo.contains("truncated") && memo.contains("300 characters"),
+        "an over-cap memo must be marked as truncated with its full length, got: {memo:?}"
+    );
+    verdict("an over-cap memo is shown marked as truncated, never silently cut");
 }
 
 /// A zero expiry never expires: a signed copy could be withheld and broadcast later, so refuse.

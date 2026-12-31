@@ -27,6 +27,7 @@ use webzjs_common::{pool, MigrationSummary, Network, Pczt, PcztOutputSummary, Pc
 use zcash_keys::address::{Address, UnifiedAddress};
 use zcash_keys::encoding::AddressCodec;
 use zcash_transparent::address::TransparentAddress;
+use zcash_primitives::transaction::txid::{to_txid, TxIdDigester};
 use zcash_transparent::keys::AccountPubKey;
 use zcash_transparent::pczt::Bip32Derivation;
 use zip32::AccountId;
@@ -73,6 +74,28 @@ pub fn pczt_validate(
     )
 }
 
+/// Compute the canonical transaction id (ZIP-244) of a PCZT from its effecting data alone.
+///
+/// The txid commits only to the transaction's effects (values, commitments, anchors, …), never to
+/// its signatures or zk-proofs, so it is fixed from the moment the PCZT is constructed. That lets
+/// the signer bind an approval to the exact transaction it is about to authorize, before the
+/// untrusted page proves and broadcasts it. The hex matches the wallet's `hex::encode(txid.as_ref())`
+/// so the Snap can compare it against the id the page later reports.
+#[wasm_bindgen]
+pub fn pczt_txid(pczt: &Pczt) -> Result<String, Error> {
+    pczt_txid_inner(pczt.clone().into())
+}
+
+pub fn pczt_txid_inner(pczt: pczt::Pczt) -> Result<String, Error> {
+    let data = pczt
+        .into_effects()
+        .map_err(|e| Error::PcztTxid(format!("could not extract effects: {e:?}")))?;
+    let digests = data.digest(TxIdDigester);
+    let txid = to_txid(data.version(), data.consensus_branch_id(), &digests)
+        .ok_or_else(|| Error::PcztTxid("unsupported transaction version".to_string()))?;
+    Ok(hex::encode(txid.as_ref()))
+}
+
 // ---------------------------------------------------------------------------
 // Inner entry points: plain Rust (no wasm), so they can be unit-tested against
 // crafted spoof PCZTs without a browser. See tests/spoof_pczt.rs.
@@ -109,6 +132,8 @@ struct Analysis {
     /// A real output's `enc_ciphertext` did not decrypt to the signed note, so we cannot prove its
     /// recipient can detect the payment — refuse.
     ciphertext_unverifiable: bool,
+    /// An output carries a non-text or unreadable memo we cannot faithfully display — refuse.
+    memo_unsupported: bool,
     /// Lock time could not be determined (conflicting per-input requirements) — refuse.
     lock_time_undeterminable: bool,
     /// ZIP-317 logical action count, for the conventional-fee floor.
@@ -185,6 +210,13 @@ pub fn pczt_validate_inner(
         return Err(Error::PcztValidate(
             "a shielded output's ciphertext could not be verified; the recipient may be unable \
              to detect the payment, refusing to sign"
+                .into(),
+        ));
+    }
+    if a.memo_unsupported {
+        return Err(Error::PcztValidate(
+            "an output carries a non-text memo that cannot be displayed for review; refusing to \
+             sign an unreadable payload"
                 .into(),
         ));
     }
@@ -314,13 +346,25 @@ fn user_address_pays_sapling(
     }
 }
 
-/// Longest memo we surface to the dialog; longer text is truncated with an ellipsis.
+/// Longest memo we surface to the dialog; longer text is marked as truncated, never silently cut.
 const MEMO_DISPLAY_CAP: usize = 200;
 
-/// Decode a memo for display; `None` for empty/non-text. Sanitized for one line: control chars
-/// fold to spaces (so a crafted memo can't forge extra dialog rows) and the text is length-capped.
-fn decode_memo(memo: &[u8; 512]) -> Option<String> {
+/// Outcome of decoding a memo for the trusted display.
+enum MemoDisplay {
+    /// Empty memo: no row to show, not an error.
+    None,
+    /// Displayable text (sanitized, and marked when truncated).
+    Text(String),
+    /// Non-text or unreadable memo we cannot faithfully display, so the signer can't vet it.
+    Unsupported,
+}
+
+/// Decode a memo for display. Text is sanitized for one line (control chars fold to spaces, so a
+/// crafted memo can't forge extra dialog rows) and marked when over the cap; a non-text or
+/// unreadable memo is `Unsupported` so the signer is never shown a hidden payload as "no memo".
+fn decode_memo(memo: &[u8; 512]) -> MemoDisplay {
     match zcash_protocol::memo::Memo::from_bytes(&memo[..]) {
+        Ok(zcash_protocol::memo::Memo::Empty) => MemoDisplay::None,
         Ok(zcash_protocol::memo::Memo::Text(text)) => {
             let cleaned: String = text
                 .to_string()
@@ -328,15 +372,20 @@ fn decode_memo(memo: &[u8; 512]) -> Option<String> {
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect();
             let s = cleaned.trim();
-            if s.is_empty() {
-                None
-            } else if s.chars().count() > MEMO_DISPLAY_CAP {
-                Some(s.chars().take(MEMO_DISPLAY_CAP).collect::<String>() + "…")
+            let total = s.chars().count();
+            if total == 0 {
+                MemoDisplay::None
+            } else if total > MEMO_DISPLAY_CAP {
+                let shown: String = s.chars().take(MEMO_DISPLAY_CAP).collect();
+                MemoDisplay::Text(format!(
+                    "{shown}… (truncated; full memo is {total} characters)"
+                ))
             } else {
-                Some(s.to_string())
+                MemoDisplay::Text(s.to_string())
             }
         }
-        _ => None,
+        // Future/Arbitrary bytes, or a malformed text memo: not safely displayable.
+        _ => MemoDisplay::Unsupported,
     }
 }
 
@@ -443,6 +492,7 @@ fn analyze_orchard_like_bundle(
     output_commitment_mismatch: &mut bool,
     recipient_unverifiable: &mut bool,
     ciphertext_unverifiable: &mut bool,
+    memo_unsupported: &mut bool,
 ) -> u64 {
     // Orchard pool (any protocol version) uses the Orchard note-encryption domain; Ironwood its own.
     let bundle_version = if pool == pool::IRONWOOD {
@@ -544,7 +594,14 @@ fn analyze_orchard_like_bundle(
                 // ciphertext is refused.
                 let memo = match ofvk.and_then(|k| recover_orchard_memo(action, k, bundle_version))
                 {
-                    Some(m) => decode_memo(&m),
+                    Some(m) => match decode_memo(&m) {
+                        MemoDisplay::None => None,
+                        MemoDisplay::Text(s) => Some(s),
+                        MemoDisplay::Unsupported => {
+                            *memo_unsupported = true;
+                            None
+                        }
+                    },
                     None => {
                         *ciphertext_unverifiable = true;
                         None
@@ -694,6 +751,7 @@ fn analyze(
     let mut output_commitment_mismatch = false;
     let mut recipient_unverifiable = false;
     let mut ciphertext_unverifiable = false;
+    let mut memo_unsupported = false;
     let mut n_orchard_actions: u64 = 0;
     let mut n_ironwood_actions: u64 = 0;
     let mut n_sapling_actions: u64 = 0;
@@ -735,6 +793,7 @@ fn analyze(
                 &mut output_commitment_mismatch,
                 &mut recipient_unverifiable,
                 &mut ciphertext_unverifiable,
+                &mut memo_unsupported,
             );
             Ok(())
         })
@@ -767,6 +826,7 @@ fn analyze(
                 &mut output_commitment_mismatch,
                 &mut recipient_unverifiable,
                 &mut ciphertext_unverifiable,
+                &mut memo_unsupported,
             );
             Ok(())
         })
@@ -858,7 +918,14 @@ fn analyze(
                         };
                         // Same ciphertext + memo check as Orchard; an undecryptable output refuses.
                         let memo = match sdfvk.and_then(|k| recover_sapling_memo(output, k)) {
-                            Some(m) => decode_memo(&m),
+                            Some(m) => match decode_memo(&m) {
+                                MemoDisplay::None => None,
+                                MemoDisplay::Text(s) => Some(s),
+                                MemoDisplay::Unsupported => {
+                                    memo_unsupported = true;
+                                    None
+                                }
+                            },
                             None => {
                                 ciphertext_unverifiable = true;
                                 None
@@ -966,6 +1033,10 @@ fn analyze(
         total_in,
         total_out,
         fee: total_in.saturating_sub(total_out),
+        sapling_in,
+        orchard_in,
+        ironwood_in,
+        transparent_in,
         expiry_height,
         lock_time,
         migration,
@@ -979,6 +1050,7 @@ fn analyze(
         output_commitment_mismatch,
         recipient_unverifiable,
         ciphertext_unverifiable,
+        memo_unsupported,
         lock_time_undeterminable,
         logical_actions,
     })

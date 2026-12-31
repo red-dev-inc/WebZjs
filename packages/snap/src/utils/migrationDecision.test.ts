@@ -61,6 +61,35 @@ describe('assessMigrationSweep', () => {
     expect(destinationPools).toEqual(['orchard']);
   });
 
+  it('accepts an Ironwood output against the portable Orchard receiver', () => {
+    // Ironwood reuses the Orchard receiver, so a post-NU6.3 sweep must be accepted, not refused.
+    const ironwoodOut: ActiveSweepOutput = {
+      pool: 'ironwood',
+      recipient: V2.orchard,
+      value: 100_000n,
+      is_change: false,
+    };
+    const { sweptToPortable, destinationPools } = assessMigrationSweep(
+      [ironwoodOut],
+      [v2(true)],
+      V2,
+    );
+    expect(sweptToPortable).toBe(100_000n);
+    expect(destinationPools).toEqual(['ironwood']);
+  });
+
+  it('rejects an Ironwood output paying a different address than the derived receiver', () => {
+    const ironwoodOther: ActiveSweepOutput = {
+      pool: 'ironwood',
+      recipient: 'u1orchard-OTHER-diversifier',
+      value: 100_000n,
+      is_change: false,
+    };
+    expect(() => assessMigrationSweep([ironwoodOther], [v2(true)], V2)).toThrow(
+      /NOT your portable/i,
+    );
+  });
+
   it('rejects a transparent output (receiver the portable wallet may not monitor)', () => {
     const transparentOut: ActiveSweepOutput = {
       pool: 'transparent',

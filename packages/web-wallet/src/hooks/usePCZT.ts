@@ -1,5 +1,10 @@
 import { useWebZjsContext } from '../context/WebzjsContext';
 import { Pczt } from '@zcashcommunitygrants/webzjs-wallet';
+import {
+  persistPendingBroadcast,
+  clearPendingBroadcast,
+  getPendingBroadcasts,
+} from '../utils/pendingBroadcast';
 import { provePcztInWorker } from '../workers/proverClient';
 import { useInvokeSnap } from './snaps/useInvokeSnap';
 import { zecToZats } from '../utils';
@@ -47,7 +52,8 @@ type PcztSendOutcome =
 export const usePczt = (): IUsePczt => {
   const { state } = useWebZjsContext();
   const invokeSnap = useInvokeSnap();
-  const { flushDbToStore, syncStateWithWallet } = useWebZjsActions();
+  const { flushDbToStore, flushDbToStoreOrThrow, syncStateWithWallet } =
+    useWebZjsActions();
 
   const [pcztTransferStatus, setPcztTransferStatus] =
     useState<PcztTransferStatus>(PcztTransferStatus.CHECK_WALLET);
@@ -178,6 +184,18 @@ export const usePczt = (): IUsePczt => {
         console.warn('Pending-tx guard check failed, proceeding:', e);
       }
 
+      // Fail closed if a prior broadcast by this wallet is still unresolved (its DB evidence may be
+      // missing after an interrupted flush): block a new payment until a reload recovers it.
+      const unresolved = (await getPendingBroadcasts()).length > 0;
+      if (unresolved) {
+        setLastError(
+          'A previous payment is still being confirmed. Reload the wallet to finish it before ' +
+            'sending again — sending now could pay twice.',
+        );
+        setPcztTransferStatus(PcztTransferStatus.BROADCAST_UNKNOWN);
+        return;
+      }
+
       // Rust's pczt_shield/pczt_send handle sync validation internally
       // (checks if behind and syncs if needed), so no JS-layer pre-check required
       setPcztTransferStatus(PcztTransferStatus.CREATING_PCZT);
@@ -203,13 +221,33 @@ export const usePczt = (): IUsePczt => {
       console.info('Shield: Proof generated successfully');
 
       setPcztTransferStatus(PcztTransferStatus.SENDING_PCZT);
-      console.info('Shield: Broadcasting transaction');
-      const outcome = await sendPczt(provedPczt);
+      // Record the signed, proved tx durably BEFORE broadcasting; refuse to broadcast if we
+      // can't (fail closed), so an interrupted submit can always be recovered on next load.
+      const reservationId = await persistPendingBroadcast(
+        provedPczt.serialize(),
+        accountId,
+      );
 
-      // Persist immediately: on either outcome the tx is stored and its notes are spent, so
-      // the pending tx must survive a reload to be rebroadcast rather than silently replaced.
-      await flushDbToStore();
-      console.info('Shield: Wallet state persisted');
+      console.info('Shield: Broadcasting transaction');
+      let outcome: PcztSendOutcome;
+      try {
+        outcome = await sendPczt(provedPczt);
+      } catch (sendErr) {
+        // Pre-broadcast failure: nothing was submitted, so drop the now-stale recovery record.
+        await clearPendingBroadcast(reservationId).catch(() => {});
+        throw sendErr;
+      }
+
+      // The tx is now stored and its notes are spent, so the pending tx must survive a reload to
+      // be rebroadcast rather than silently replaced. Clear the recovery record only once the DB
+      // flush is confirmed; otherwise keep it so startup reconcile can finish the job.
+      try {
+        await flushDbToStoreOrThrow();
+        await clearPendingBroadcast(reservationId).catch(() => {});
+        console.info('Shield: Wallet state persisted');
+      } catch (flushErr) {
+        console.error('Shield: DB flush failed; recovery record retained', flushErr);
+      }
 
       if (outcome.status === 'broadcast_failed') {
         // The tx may already be on-chain. Do not offer a fresh payment — keep the txid so the

@@ -8,7 +8,7 @@ members = [
     "crates/webzjs-wallet",
 ]
 # A path dependency inside the workspace directory would otherwise become a member.
-exclude = ["vendor/tonic-web-wasm-client"]
+exclude = ["vendor/tonic-web-wasm-client", "vendor/wasm_thread"]
 
 [profile.release]
 # Tell `rustc` to optimize for small code size.
@@ -38,7 +38,7 @@ tokio_with_wasm = { version = "0.7.1", features = ["rt", "rt-multi-thread", "syn
 ## `cargo update` can't silently move it. For local store work, swap it to `{ path = "../zcash_client_memory" }`.
 zcash_keys = { version = "=0.17.0", features = ["transparent-inputs", "orchard", "sapling", "unstable"] }
 zcash_client_backend = { version = "=0.25.0", default-features = false, features = ["sync", "lightwalletd-tonic", "orchard", "zeroize"] }
-zcash_client_memory = { git = "https://github.com/red-dev-inc/zcash_client_memory", rev = "b4c8f0d33c65c5bab4155ddeba4f201ea2d28c43", features = ["orchard", "transparent-inputs"] }
+zcash_client_memory = { git = "https://github.com/red-dev-inc/zcash_client_memory", rev = "3dd43f92346a5275a4b88d66f9b269d7ab42f768", features = ["orchard", "transparent-inputs"] }
 zcash_primitives = { version = "=0.31.0" }
 zcash_transparent = { version = "=0.11.0", default-features = false }
 zcash_address = { version = "=0.14.0" }
@@ -95,6 +95,12 @@ byte-unit = { version = "5.1.4", features = ["byte"] }
 # tonic-web-wasm-client 0.8.0 rejects as `MalformedResponse`, so sync fails. See
 # vendor/tonic-web-wasm-client/VENDORED.md. Remove once fixed upstream.
 tonic-web-wasm-client = { path = "vendor/tonic-web-wasm-client" }
+
+# Upstream wasm_thread bootstraps its worker pool with js_sys::eval, which forces the web wallet's
+# CSP to allow 'unsafe-eval'. This vendored copy replaces those eval calls so the CSP can drop it.
+# See vendor/wasm_thread/VENDORED.md. Remove once an eval-free release is available upstream.
+[patch."https://github.com/ec2/wasm_thread"]
+wasm_thread = { path = "vendor/wasm_thread" }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(wasm_bindgen)', 'cfg(wasm_bindgen_unstable_test_coverage)'] }

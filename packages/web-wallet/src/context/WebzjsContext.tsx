@@ -33,6 +33,10 @@ export interface WebZjsState {
   syncInProgress: boolean;
   loading: boolean;
   initialized: boolean;
+  // True when a wallet was (re)built with no evidence of prior use, so it started scanning at the tip.
+  // A genuinely returning wallet whose local data was fully lost is indistinguishable from a new one
+  // here, so the UI offers a conservative full-history rescan rather than silently assuming it is new.
+  uncertainRecovery: boolean;
 }
 
 type Action =
@@ -43,7 +47,8 @@ type Action =
   | { type: 'set-active-account'; payload: number }
   | { type: 'set-sync-in-progress'; payload: boolean }
   | { type: 'set-loading'; payload: boolean }
-  | { type: 'set-initialized'; payload: boolean };
+  | { type: 'set-initialized'; payload: boolean }
+  | { type: 'set-uncertain-recovery'; payload: boolean };
 
 const initialState: WebZjsState = {
   webWallet: null,
@@ -55,6 +60,7 @@ const initialState: WebZjsState = {
   syncInProgress: false,
   loading: false,
   initialized: false,
+  uncertainRecovery: false,
 };
 
 function reducer(state: WebZjsState, action: Action): WebZjsState {
@@ -75,6 +81,8 @@ function reducer(state: WebZjsState, action: Action): WebZjsState {
       return { ...state, loading: action.payload };
     case 'set-initialized':
       return { ...state, initialized: action.payload };
+    case 'set-uncertain-recovery':
+      return { ...state, uncertainRecovery: action.payload };
     default:
       return state;
   }

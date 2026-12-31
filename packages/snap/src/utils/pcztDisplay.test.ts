@@ -6,8 +6,11 @@ import {
   capitalizePool,
   isSelfTransfer,
   shieldedInflow,
+  selfTransferClaimMatches,
   assessOutputs,
+  assessMigrationDisclosure,
   type AssessableOutput,
+  type PoolInputs,
 } from './pcztDisplay';
 
 describe('zatsToZec', () => {
@@ -149,11 +152,143 @@ describe('isSelfTransfer and shieldedInflow', () => {
   });
 
   it('is not a self-transfer when any output leaves to a third party', () => {
-    const outputs = [out('orchard', 100_000n, false), out('orchard', 5_000n, true)];
+    const outputs = [
+      out('orchard', 100_000n, false),
+      out('orchard', 5_000n, true),
+    ];
     expect(isSelfTransfer(outputs)).toBe(false);
   });
 
   it('is not a self-transfer for an empty output set', () => {
     expect(isSelfTransfer([])).toBe(false);
+  });
+});
+
+describe('selfTransferClaimMatches', () => {
+  const fee = 10_000n;
+  it('accepts a claim equal to the shielded inflow (net claim)', () => {
+    expect(selfTransferClaimMatches(1_000_000n, 1_000_000n, fee)).toBe(true);
+  });
+  it('accepts a claim up to the inflow plus the fee (gross shield claim)', () => {
+    // A shield claims the gross transparent input; the inflow is that minus the fee.
+    expect(selfTransferClaimMatches(1_000_000n, 1_010_000n, fee)).toBe(true);
+  });
+  it('rejects a claim below the actual inflow', () => {
+    expect(selfTransferClaimMatches(1_000_000n, 999_999n, fee)).toBe(false);
+  });
+  it('rejects a claim that overstates beyond the inflow plus fee', () => {
+    expect(selfTransferClaimMatches(1_000_000n, 1_010_001n, fee)).toBe(false);
+  });
+  it('flags a grossly understated claim (site says ~0 while a large amount moves)', () => {
+    expect(selfTransferClaimMatches(5_000_000_000n, 0n, fee)).toBe(false);
+  });
+});
+
+describe('assessMigrationDisclosure', () => {
+  const pools = (
+    sapling: bigint,
+    orchard: bigint,
+    ironwood: bigint,
+    transparent: bigint,
+  ): PoolInputs => ({ sapling, orchard, ironwood, transparent });
+
+  it('lists gross sources but reports only the net value that becomes public', () => {
+    // Sapling 10k + Orchard 20k + transparent 5k consolidated into Orchard (fee 1k).
+    const d = assessMigrationDisclosure(
+      pools(10_000n, 20_000n, 0n, 5_000n),
+      pools(0n, 34_000n, 0n, 0n),
+      1_000n,
+    );
+    expect(d.sources).toStrictEqual([
+      { pool: 'sapling', zats: 10_000n },
+      { pool: 'orchard', zats: 20_000n },
+      { pool: 'transparent', zats: 5_000n },
+    ]);
+    expect(d.transparentZats).toBe(5_000n);
+    // Sapling (10k) crosses less the 1k fee + transparent (5k); the 20k already in Orchard stays private.
+    expect(d.publicZats).toBe(14_000n);
+    expect(d.crossesPools).toBe(true);
+    expect(d.netChanges).toStrictEqual([
+      { pool: 'sapling', net: 10_000n },
+      { pool: 'orchard', net: -14_000n },
+      { pool: 'transparent', net: 5_000n },
+    ]);
+  });
+
+  it('within one shielded pool leaks only the fee', () => {
+    const d = assessMigrationDisclosure(
+      pools(0n, 90_000n, 0n, 0n),
+      pools(0n, 89_000n, 0n, 0n),
+      1_000n,
+    );
+    expect(d.onlyFeePublic).toBe(true);
+    expect(d.crossesPools).toBe(false);
+    expect(d.publicZats).toBe(0n);
+    expect(d.transparentZats).toBe(0n);
+  });
+
+  it('crossing shielded pools reveals the amount (less the fee)', () => {
+    // Sapling funds landing in the Orchard-only destination cross the turnstile.
+    const d = assessMigrationDisclosure(
+      pools(90_000n, 0n, 0n, 0n),
+      pools(0n, 89_000n, 0n, 0n),
+      1_000n,
+    );
+    expect(d.crossesPools).toBe(true);
+    expect(d.onlyFeePublic).toBe(false);
+    expect(d.publicZats).toBe(89_000n);
+  });
+
+  it('counts only the crossing pool when another source matches the destination', () => {
+    // Sapling 40k crosses into Orchard; Orchard 50k stays within Orchard and is NOT public.
+    const d = assessMigrationDisclosure(
+      pools(40_000n, 50_000n, 0n, 0n),
+      pools(0n, 89_000n, 0n, 0n),
+      1_000n,
+    );
+    expect(d.crossesPools).toBe(true);
+    expect(d.onlyFeePublic).toBe(false);
+    expect(d.publicZats).toBe(39_000n);
+  });
+
+  it('a source pool with net outflow still counts even when it is also a destination', () => {
+    // Sapling 100M in; 40M returns to Sapling, 59.98M crosses to Ironwood (fee 20k).
+    // The earlier destination-exclusion bug reported publicZats 0 / onlyFeePublic true here.
+    const d = assessMigrationDisclosure(
+      pools(100_000_000n, 0n, 0n, 0n),
+      pools(40_000_000n, 0n, 59_980_000n, 0n),
+      20_000n,
+    );
+    expect(d.crossesPools).toBe(true);
+    expect(d.onlyFeePublic).toBe(false);
+    expect(d.publicZats).toBe(59_980_000n);
+    expect(d.netChanges).toStrictEqual([
+      { pool: 'sapling', net: 60_000_000n },
+      { pool: 'ironwood', net: -59_980_000n },
+    ]);
+  });
+
+  it('transparent funds are never treated as fee-only (they are already public)', () => {
+    const d = assessMigrationDisclosure(
+      pools(0n, 0n, 0n, 20_000n),
+      pools(0n, 19_000n, 0n, 0n),
+      1_000n,
+    );
+    expect(d.onlyFeePublic).toBe(false);
+    expect(d.crossesPools).toBe(false);
+    expect(d.publicZats).toBe(20_000n);
+    expect(d.transparentZats).toBe(20_000n);
+  });
+
+  it('transparent alongside a within-pool shielded move is still public', () => {
+    const d = assessMigrationDisclosure(
+      pools(0n, 90_000n, 0n, 20_000n),
+      pools(0n, 109_000n, 0n, 0n),
+      1_000n,
+    );
+    expect(d.onlyFeePublic).toBe(false);
+    expect(d.crossesPools).toBe(false);
+    expect(d.publicZats).toBe(20_000n);
+    expect(d.transparentZats).toBe(20_000n);
   });
 });

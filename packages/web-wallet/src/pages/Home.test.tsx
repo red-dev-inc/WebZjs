@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
-import React from 'react';
 import Home from './Home';
 
 // Mock react-router-dom
@@ -12,7 +11,8 @@ vi.mock('react-router-dom', () => ({
 // Mock contexts
 const mockWebZjsState = {
   loading: false,
-  activeAccount: null,
+  activeAccount: null as number | null,
+  initialized: false,
   error: null,
 };
 
@@ -20,7 +20,9 @@ const mockWebZjsDispatch = vi.fn();
 const mockInitWallet = vi.fn();
 const mockGetAccountData = vi.fn();
 const mockConnectWebZjsSnap = vi.fn();
-const mockInstalledSnap = null;
+const mockRecoverWallet = vi.fn();
+const mockReconcilePendingBroadcast = vi.fn();
+let mockInstalledSnap: unknown = null;
 let mockIsPendingRequest = false;
 
 vi.mock('../context/WebzjsContext', () => ({
@@ -44,6 +46,8 @@ vi.mock('../hooks', () => ({
   useWebZjsActions: () => ({
     getAccountData: mockGetAccountData,
     connectWebZjsSnap: mockConnectWebZjsSnap,
+    recoverWallet: mockRecoverWallet,
+    reconcilePendingBroadcast: mockReconcilePendingBroadcast,
   }),
 }));
 
@@ -64,7 +68,9 @@ describe('Home', () => {
     vi.clearAllMocks();
     mockWebZjsState.loading = false;
     mockWebZjsState.activeAccount = null;
+    mockWebZjsState.initialized = false;
     mockWebZjsState.error = null;
+    mockInstalledSnap = null;
     mockIsPendingRequest = false;
   });
 
@@ -95,7 +101,7 @@ describe('Home', () => {
     }));
 
     // Direct manipulation for this test
-    const { rerender } = render(<Home />);
+    render(<Home />);
 
     // Since we're using module-level mock variables, we need to test by updating mockIsPendingRequest
     // The component should show the warning banner
@@ -151,6 +157,47 @@ describe('Home', () => {
     // Wait for async operations
     await new Promise(resolve => setTimeout(resolve, 0));
 
+    expect(mockNavigate).toHaveBeenCalledWith('/dashboard/account-summary');
+  });
+
+  it('reconciles pending broadcasts before dashboard when an account is restored on reload', async () => {
+    mockInstalledSnap = { id: 'npm:test-snap' };
+    mockWebZjsState.activeAccount = 0;
+    mockGetAccountData.mockResolvedValueOnce({ unifiedAddress: 'u1test' });
+    mockReconcilePendingBroadcast.mockResolvedValueOnce(undefined);
+
+    render(<Home />);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(mockReconcilePendingBroadcast).toHaveBeenCalledTimes(1);
+    expect(mockNavigate).toHaveBeenCalledWith('/dashboard/account-summary');
+  });
+
+  it('still reaches the dashboard if reconcile fails on reload', async () => {
+    mockInstalledSnap = { id: 'npm:test-snap' };
+    mockWebZjsState.activeAccount = 0;
+    mockGetAccountData.mockResolvedValueOnce({ unifiedAddress: 'u1test' });
+    mockReconcilePendingBroadcast.mockRejectedValueOnce(new Error('offline'));
+
+    render(<Home />);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(mockReconcilePendingBroadcast).toHaveBeenCalledTimes(1);
+    expect(mockNavigate).toHaveBeenCalledWith('/dashboard/account-summary');
+  });
+
+  it('reconciles pending broadcasts after auto-recovery', async () => {
+    mockInstalledSnap = { id: 'npm:test-snap' };
+    mockWebZjsState.initialized = true;
+    mockWebZjsState.activeAccount = null;
+    mockRecoverWallet.mockResolvedValueOnce(undefined);
+    mockReconcilePendingBroadcast.mockResolvedValueOnce(undefined);
+
+    render(<Home />);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(mockRecoverWallet).toHaveBeenCalledTimes(1);
+    expect(mockReconcilePendingBroadcast).toHaveBeenCalledTimes(1);
     expect(mockNavigate).toHaveBeenCalledWith('/dashboard/account-summary');
   });
 

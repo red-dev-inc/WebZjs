@@ -86,8 +86,10 @@ export function assessMigrationSweep(
           'honest sweep moves the whole balance with no change.',
       );
     }
+    // Ironwood (post-NU6.3) reuses the account's Orchard receiver, so it resolves against the
+    // same portable address; ownership and the exact-address check below are unchanged.
     const expected =
-      out.pool === 'orchard'
+      out.pool === 'orchard' || out.pool === 'ironwood'
         ? v2Receivers.orchard
         : out.pool === 'sapling'
           ? v2Receivers.sapling

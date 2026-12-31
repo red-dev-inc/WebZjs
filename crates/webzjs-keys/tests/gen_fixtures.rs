@@ -1183,4 +1183,37 @@ fn generate_fixtures() {
         )],
     );
     write_fixture("sapling_internal_spend", &sapling_internal);
+
+    // binary_memo: a payment whose memo is arbitrary (non-text) bytes (ZIP-302 leading 0xFF). The
+    // decoder cannot faithfully display it, so validate must refuse rather than show "no memo".
+    // (Appended last.)
+    let mut binary_memo = [0u8; 512];
+    binary_memo[0] = 0xFF;
+    binary_memo[1..9].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02, 0x03]);
+    let binary_memo_pczt = make_orchard_pczt_with_memo(
+        &mut rng,
+        &our,
+        100_000,
+        Some(our_ext_ovk.clone()),
+        bridge_addr,
+        90_000,
+        binary_memo,
+    );
+    write_fixture("binary_memo", &binary_memo_pczt);
+
+    // long_memo: a text memo longer than the display cap — describe must surface it marked as
+    // truncated, never silently cut. (Appended last.)
+    let mut long_memo = [0u8; 512];
+    let long_text = [b'A'; 300];
+    long_memo[..long_text.len()].copy_from_slice(&long_text);
+    let long_memo_pczt = make_orchard_pczt_with_memo(
+        &mut rng,
+        &our,
+        100_000,
+        Some(our_ext_ovk.clone()),
+        bridge_addr,
+        90_000,
+        long_memo,
+    );
+    write_fixture("long_memo", &long_memo_pczt);
 }

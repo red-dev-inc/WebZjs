@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   evaluateMigrationPreflight,
   classifySweepStatus,
+  classifyPostSweep,
   MigrationPreflightFacts,
 } from './migrationPreflight';
 import { SHIELDING_THRESHOLD_ZATS } from '../config/constants';
@@ -67,25 +68,47 @@ describe('evaluateMigrationPreflight', () => {
     expect(r.shieldFirst).toBe(true);
   });
 
-  it('blocks when there is no shielded balance and nothing worth shielding', () => {
+  it('allows an empty-switch (no sweep) when the account is exactly empty', () => {
     const r = evaluateMigrationPreflight({ ...ready, shieldedBalance: 0 });
-    expect(r.allowed).toBe(false);
-    expect(r.error).toMatch(/no shielded balance/i);
+    expect(r.allowed).toBe(true);
+    expect(r.emptySwitch).toBe(true);
+    expect(r.shieldFirst).toBe(false);
+    expect(r.error).toBeNull();
+    expect(r.warning).toBeNull();
   });
 
-  it('treats a negative shielded balance as nothing to migrate', () => {
+  it('does not empty-switch when there are funds to sweep', () => {
+    const r = evaluateMigrationPreflight(ready);
+    expect(r.allowed).toBe(true);
+    expect(r.emptySwitch).toBe(false);
+  });
+
+  it('does not empty-switch when a shieldable transparent balance exists', () => {
+    const r = evaluateMigrationPreflight({
+      ...ready,
+      shieldedBalance: 0,
+      unshieldedBalance: SHIELDING_THRESHOLD_ZATS + 1,
+    });
+    expect(r.allowed).toBe(true);
+    expect(r.emptySwitch).toBe(false);
+    expect(r.shieldFirst).toBe(true);
+  });
+
+  it('treats a negative shielded balance as nothing to migrate (no empty-switch)', () => {
     const r = evaluateMigrationPreflight({ ...ready, shieldedBalance: -5 });
     expect(r.allowed).toBe(false);
+    expect(r.emptySwitch).toBe(false);
     expect(r.error).toMatch(/no shielded balance/i);
   });
 
-  it('blocks a tiny residual with no shielded balance (nothing to sweep)', () => {
+  it('blocks a tiny residual with no shielded balance (no empty-switch)', () => {
     const r = evaluateMigrationPreflight({
       ...ready,
       unshieldedBalance: 1,
       shieldedBalance: 0,
     });
     expect(r.allowed).toBe(false);
+    expect(r.emptySwitch).toBe(false);
     expect(r.error).toMatch(/no shielded balance/i);
   });
 
@@ -146,5 +169,23 @@ describe('classifySweepStatus', () => {
     expect(
       classifySweepStatus({ txid: 'a', status: 'Pending', confirmations: 0 }),
     ).toBe('pending');
+  });
+});
+
+describe('classifyPostSweep', () => {
+  const DUST = 5_000;
+
+  it('commits when only dust remains', () => {
+    expect(classifyPostSweep(0, DUST)).toBe('commit');
+    expect(classifyPostSweep(DUST, DUST)).toBe('commit');
+  });
+
+  it('needs a follow-up sweep when spendable funds remain above the threshold', () => {
+    expect(classifyPostSweep(DUST + 1, DUST)).toBe('partial-sweep');
+    expect(classifyPostSweep(100_000, DUST)).toBe('partial-sweep');
+  });
+
+  it('is unverifiable (fail closed) when the balance could not be read', () => {
+    expect(classifyPostSweep(null, DUST)).toBe('unverifiable');
   });
 });

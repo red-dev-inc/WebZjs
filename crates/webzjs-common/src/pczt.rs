@@ -31,8 +31,11 @@ impl Pczt {
             .expect("serializing a PCZT to its latest version should not fail")
     }
 
-    /// Deserialize to a Pczt from postcard bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Pczt {
-        Self(pczt::Pczt::parse(bytes).unwrap())
+    /// Deserialize to a Pczt from postcard bytes. Returns an error (thrown to JS) rather than
+    /// panicking the WASM instance when the dApp supplies malformed bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Pczt, JsError> {
+        pczt::Pczt::parse(bytes)
+            .map(Self)
+            .map_err(|e| JsError::new(&format!("invalid PCZT bytes: {e:?}")))
     }
 }

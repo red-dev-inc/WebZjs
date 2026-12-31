@@ -18,6 +18,8 @@ pub enum Error {
     PcztDescribe(String),
     #[error("Pczt validation failed: {0}")]
     PcztValidate(String),
+    #[error("Failed to compute Pczt txid: {0}")]
+    PcztTxid(String),
     #[error("Error attempting to get seed fingerprint.")]
     SeedFingerprint,
     #[error("Failed to derive transparent address from UFVK")]
