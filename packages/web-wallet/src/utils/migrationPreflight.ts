@@ -1,7 +1,11 @@
 // Pure migration decision logic, split out of useMigration so the guard ordering and the
 // sweep-mined classification can be unit-tested without the wallet, snap, or workers.
 
-import { SHIELDING_THRESHOLD_ZATS } from '../config/constants';
+import {
+  MIN_SHIELDING_FEE_ZATS,
+  MIN_SWEEP_FEE_ZATS,
+  SHIELDING_THRESHOLD_ZATS,
+} from '../config/constants';
 import { zatsToZec } from './zatsToZec';
 
 export interface MigrationPreflightFacts {
@@ -15,6 +19,12 @@ export interface MigrationPreflightFacts {
   unshieldedBalance: number;
   /** Confirmed shielded balance (what the sweep can move). */
   shieldedBalance: number;
+  /** Shielded notes too small to ever spend, which the sweep leaves behind; not in shieldedBalance. */
+  shieldedDust?: number;
+  /** The wallet already found this transparent balance too small, for its inputs, to pay the fee. */
+  transparentUneconomic?: boolean;
+  /** The wallet already found this shielded balance too small, for its notes, to pay the fee. */
+  shieldedUneconomic?: boolean;
 }
 
 export interface MigrationPreflightResult {
@@ -26,8 +36,10 @@ export interface MigrationPreflightResult {
   shieldFirst: boolean;
   /** Advisory to show before proceeding (e.g. an unshieldable residual); null when none. */
   warning: string | null;
-  /** True when the account is empty: switch straight to v2 with no sweep transaction. */
+  /** True when nothing can be moved (empty, or only dust): switch to v2 with no transaction. */
   emptySwitch: boolean;
+  /** Zatoshis that will stay in the legacy account because they cannot pay the fee to move. */
+  residualZats: number;
 }
 
 // Decide whether a v1 -> v2 sweep may proceed. Order matters: each earlier condition
@@ -35,7 +47,12 @@ export interface MigrationPreflightResult {
 export function evaluateMigrationPreflight(
   f: MigrationPreflightFacts,
 ): MigrationPreflightResult {
-  const base = { shieldFirst: false, warning: null, emptySwitch: false };
+  const base = {
+    shieldFirst: false,
+    warning: null,
+    emptySwitch: false,
+    residualZats: 0,
+  };
   if (f.balanceLoading || f.isCached) {
     return {
       ...base,
@@ -54,24 +71,10 @@ export function evaluateMigrationPreflight(
     };
   }
 
-  // The sweep moves shielded funds only. Transparent funds above the shielding threshold
-  // are shielded as part of the migration; a smaller residual cannot be shielded at all.
-  const transparentShieldable = f.unshieldedBalance > SHIELDING_THRESHOLD_ZATS;
-  const transparentResidual = f.unshieldedBalance > 0 && !transparentShieldable;
+  const dust = f.shieldedDust ?? 0;
 
-  if (f.shieldedBalance <= 0 && !transparentShieldable) {
-    // Nothing shielded and nothing shieldable. If the account is exactly empty, flip straight to v2
-    // with no sweep (a first-time user never has to receive-then-sweep just to get portable keys). A
-    // sub-threshold transparent residual, or a negative/garbage reading, is not empty: refuse as before.
-    if (f.shieldedBalance === 0 && f.unshieldedBalance === 0) {
-      return {
-        allowed: true,
-        error: null,
-        shieldFirst: false,
-        warning: null,
-        emptySwitch: true,
-      };
-    }
+  // A negative or unreadable balance is not dust: never switch on it.
+  if (!(f.shieldedBalance >= 0 && f.unshieldedBalance >= 0 && dust >= 0)) {
     return {
       ...base,
       allowed: false,
@@ -79,31 +82,53 @@ export function evaluateMigrationPreflight(
     };
   }
 
-  if (transparentShieldable) {
-    // Shielding runs first, then the sweep moves the now-shielded funds.
-    return {
-      allowed: true,
-      error: null,
-      shieldFirst: true,
-      warning: null,
-      emptySwitch: false,
-    };
-  }
+  // The sweep moves shielded funds only, so transparent funds are shielded first, but only if the
+  // result could then pay for the sweep. Otherwise the fee would be spent and the rest still stuck.
+  const shieldFirst =
+    !f.transparentUneconomic &&
+    f.unshieldedBalance > SHIELDING_THRESHOLD_ZATS &&
+    f.shieldedBalance + f.unshieldedBalance - MIN_SHIELDING_FEE_ZATS >
+      MIN_SWEEP_FEE_ZATS;
+  const sweepable =
+    !f.shieldedUneconomic && f.shieldedBalance > MIN_SWEEP_FEE_ZATS;
 
-  if (transparentResidual) {
+  if (!shieldFirst && !sweepable) {
+    const residualZats = f.shieldedBalance + f.unshieldedBalance + dust;
     return {
       allowed: true,
       error: null,
       shieldFirst: false,
-      emptySwitch: false,
-      warning:
-        `A small transparent balance (${zatsToZec(f.unshieldedBalance).toFixed(8)} ZEC) ` +
-        'is below the amount that can be shielded, so it will remain in your legacy ' +
-        'account and will not be visible after you switch.',
+      emptySwitch: true,
+      residualZats,
+      warning: residualZats > 0 ? residualWarning(residualZats) : null,
     };
   }
 
-  return { allowed: true, error: null, ...base };
+  const residualZats = (shieldFirst ? 0 : f.unshieldedBalance) + dust;
+  return {
+    allowed: true,
+    error: null,
+    shieldFirst,
+    emptySwitch: false,
+    residualZats,
+    warning: residualZats > 0 ? residualWarning(residualZats) : null,
+  };
+}
+
+function residualWarning(zats: number): string {
+  return (
+    `${zatsToZec(zats).toFixed(8)} ZEC is too small to pay the network fee to move it, so it will ` +
+    'stay in your legacy account and will not be part of your balance after you switch. If the ' +
+    'legacy account later holds enough to cover the fees, you can recover it from this page.'
+  );
+}
+
+/**
+ * True if the wallet could not build a transaction because the balance does not cover its fee. Use it
+ * only on errors from building: text from the server must never be able to select this path.
+ */
+export function isBelowFeeError(e: unknown): boolean {
+  return String(e).includes('InsufficientFunds');
 }
 
 /**

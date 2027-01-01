@@ -3,16 +3,13 @@ import { InitOutput } from '@zcashcommunitygrants/webzjs-keys';
 import { initialiseWasm } from './utils/initialiseWasm';
 import {
   OnRpcRequestHandler,
-  OnUserInputHandler,
-  UserInputEventType,
 } from '@metamask/snaps-sdk';
-import { setBirthdayBlock } from './rpc/setBirthdayBlock';
 import { getSnapState } from './rpc/getSnapState';
-import { SetBirthdayBlockParams, SignPcztParams, SnapState } from './types';
+import { SignPcztParams, SnapState } from './types';
 import { setSnapState } from './rpc/setSnapState';
 import { signPczt } from './rpc/signPczt'
 
-import { assert, object, number, optional, string, boolean, nullable } from 'superstruct';
+import { assert, object, number, optional, string, boolean, nullable, integer, size } from 'superstruct';
 import { getSeedFingerprint } from './rpc/getSeedFingerprint';
 import { exportZcashSecret } from './rpc/exportSecret';
 import {
@@ -32,6 +29,9 @@ import {
   signLegacyShield,
   type SignLegacyShieldParams,
 } from './rpc/signLegacyShield';
+
+/** 21 million ZEC in zatoshis. */
+const MAX_ZATS = 2_100_000_000_000_000;
 import type { OnInstallHandler, Json } from '@metamask/snaps-sdk';
 import { installDialog } from './utils/dialogs';
 
@@ -87,12 +87,19 @@ export const onRpcRequest: OnRpcRequestHandler = async ({ request, origin }) => 
         (request.params as unknown as { expectedTxid: string }).expectedTxid,
       );
     case 'commitEmptySwitch':
-      // No params: an empty-balance v1 -> v2 flip that moves no funds. Origin-gated by a dialog.
-      return await commitEmptySwitch(origin);
-    case 'setBirthdayBlock':
-      // latestBlock is required: an absent value put NaN into the sync-start height.
-      assert(request.params, object({ latestBlock: number() }));
-      return await setBirthdayBlock(request.params as SetBirthdayBlockParams);
+      // A v1 -> v2 flip that moves no funds, gated by a dialog. `residualZats` is the dApp's report of
+      // the dust left behind (the Snap cannot read balances); the dialog attributes it to the site.
+      assert(
+        request.params,
+        optional(
+          object({ residualZats: optional(size(integer(), 0, MAX_ZATS)) }),
+        ),
+      );
+      return await commitEmptySwitch(
+        origin,
+        (request.params as { residualZats?: number } | undefined)
+          ?.residualZats ?? 0,
+      );
     case 'getSnapStete': {
       // Redact the legacy seed fingerprint from this ungated read: it is a per-seed identifier gated
       // elsewhere behind a consent dialog, so it must not be disclosed here (and redacting it also keeps
@@ -147,25 +154,6 @@ export const onRpcRequest: OnRpcRequestHandler = async ({ request, origin }) => 
       );
     default:
       throw new Error('Method not found.');
-  }
-};
-
-export const onUserInput: OnUserInputHandler = async ({ id, event }) => {
-  if (event.type === UserInputEventType.FormSubmitEvent) {
-    switch (event.name) {
-      case 'birthday-block-form':
-        await snap.request({
-          method: 'snap_resolveInterface',
-          params: {
-            id,
-            value: event.value,
-          },
-        });
-        break;
-
-      default:
-        break;
-    }
   }
 };
 

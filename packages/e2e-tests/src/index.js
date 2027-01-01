@@ -1,7 +1,7 @@
-import initWasm, * as WebZJSWallet from '@chainsafe/webzjs-wallet';
-import { initThreadPool, WebWallet } from '@chainsafe/webzjs-wallet';
-import initKeys, * as WebZJSKeys from '@chainsafe/webzjs-keys';
-import initRequests, * as WebZJSRequests from '@chainsafe/webzjs-requests';
+import initWasm, * as WebZJSWallet from '@zcashcommunitygrants/webzjs-wallet';
+import { initThreadPool, WebWallet } from '@zcashcommunitygrants/webzjs-wallet';
+import initKeys, * as WebZJSKeys from '@zcashcommunitygrants/webzjs-keys';
+import initRequests, * as WebZJSRequests from '@zcashcommunitygrants/webzjs-requests';
 
 window.WebZJSWallet = WebZJSWallet;
 window.WebZJSKeys = WebZJSKeys;

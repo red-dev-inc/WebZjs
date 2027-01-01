@@ -38,7 +38,7 @@ tokio_with_wasm = { version = "0.7.1", features = ["rt", "rt-multi-thread", "syn
 ## `cargo update` can't silently move it. For local store work, swap it to `{ path = "../zcash_client_memory" }`.
 zcash_keys = { version = "=0.17.0", features = ["transparent-inputs", "orchard", "sapling", "unstable"] }
 zcash_client_backend = { version = "=0.25.0", default-features = false, features = ["sync", "lightwalletd-tonic", "orchard", "zeroize"] }
-zcash_client_memory = { git = "https://github.com/red-dev-inc/zcash_client_memory", rev = "3dd43f92346a5275a4b88d66f9b269d7ab42f768", features = ["orchard", "transparent-inputs"] }
+zcash_client_memory = { git = "https://github.com/red-dev-inc/zcash_client_memory", rev = "af1620922d0d5436b3210144892c3bfeb4d3bf7d", features = ["orchard", "transparent-inputs"] }
 zcash_primitives = { version = "=0.31.0" }
 zcash_transparent = { version = "=0.11.0", default-features = false }
 zcash_address = { version = "=0.14.0" }

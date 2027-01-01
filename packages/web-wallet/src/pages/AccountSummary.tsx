@@ -77,6 +77,7 @@ function AccountSummary() {
     migrationStatus,
     migrationError,
     migrationWarning,
+    switchWithoutSweep,
     hasPendingMigration,
   } = useMigration();
 
@@ -92,9 +93,15 @@ function AccountSummary() {
 
   const handleMigrate = async () => {
     const ok = window.confirm(
-      'This moves all of your funds from your current (legacy) Zcash account to ' +
+      switchWithoutSweep
+        ? 'This switches your wallet to a new portable account whose recovery ' +
+            'phrase you can export. No funds are moved.' +
+            (migrationWarning ? `\n\n${migrationWarning}` : '') +
+            '\n\nContinue?'
+        : 'This moves your funds from your current (legacy) Zcash account to ' +
         'a new portable account whose recovery phrase you can export. You will ' +
         'approve the transaction in MetaMask.\n\n' +
+        (migrationWarning ? `${migrationWarning}\n\n` : '') +
         'This can take a few minutes and your browser may freeze while the ' +
         'transaction is being proved — this is normal. Please keep this tab open ' +
         'and do not close it until the migration finishes. Continue?',
@@ -263,9 +270,8 @@ function AccountSummary() {
             Finish switching to your portable account
           </div>
           <div className="text-amber-700 text-sm font-inter">
-            Your funds were already sent to your portable account, but the
-            switch wasn&apos;t finished. Complete it below — do not migrate
-            again. Until it finishes, the balance and addresses shown may still
+            The switch to your portable account has started but wasn&apos;t
+            finished. Complete it below — do not migrate again. Until it finishes, the balance and addresses shown may still
             be your legacy account&apos;s, so finish switching before receiving
             new funds.
           </div>
@@ -278,7 +284,7 @@ function AccountSummary() {
           </button>
           {migrationStatus === MigrationStatus.DONE && (
             <div className="text-green-700 text-sm font-inter">
-              Migration complete — your funds are now in your portable account.
+              Migration complete — this wallet now uses your portable account.
             </div>
           )}
           {migrationError && (
@@ -317,11 +323,13 @@ function AccountSummary() {
           >
             {migrationInProgress
               ? migrationStatus
-              : 'Move funds to portable account'}
+              : switchWithoutSweep
+                ? 'Switch to portable account'
+                : 'Move funds to portable account'}
           </button>
           {migrationStatus === MigrationStatus.DONE && (
             <div className="text-green-700 text-sm font-inter">
-              Migration complete — your funds are now in your portable account.
+              Migration complete — this wallet now uses your portable account.
             </div>
           )}
           {migrationError && (

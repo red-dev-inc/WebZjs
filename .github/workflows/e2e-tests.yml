@@ -35,6 +35,8 @@ jobs:
       working-directory: ./packages/e2e-tests/
       run: yarn playwright install --with-deps
 
+    # Non-blocking for now: the browser matrix (wasm threads on webkit) can flake and
+    # some specs are still thin. Runs and reports without failing the whole workflow.
     - name: Run Playwright tests
-      if: false  # Skip e2e test
+      continue-on-error: true
       run: yarn run test:e2e

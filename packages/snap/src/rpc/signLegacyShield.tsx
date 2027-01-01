@@ -1,12 +1,4 @@
 import {
-  Bold,
-  Box,
-  Copyable,
-  Divider,
-  Heading,
-  Text,
-} from '@metamask/snaps-sdk/jsx';
-import {
   SeedFingerprint,
   UnifiedSpendingKey,
   pczt_describe,
@@ -22,7 +14,8 @@ import {
   LEGACY_DERIVATION_VERSION,
   PORTABLE_DERIVATION_VERSION,
 } from '../utils/getSeed';
-import { zatsToZec } from '../utils/pcztDisplay';
+
+import { buildLegacyShieldContent } from './signDialogContent';
 
 export type SignLegacyShieldParams = {
   pcztHexTring: string;
@@ -40,11 +33,11 @@ type PcztSummary = {
   outputs: PcztOutputSummary[];
   fee: number | bigint;
   expiry_height: number;
-  // Per-pool input totals (optional for older key builds that predate them).
-  sapling_in?: number | bigint;
-  orchard_in?: number | bigint;
-  ironwood_in?: number | bigint;
-  transparent_in?: number | bigint;
+  total_in: number | bigint;
+  sapling_in: number | bigint;
+  orchard_in: number | bigint;
+  ironwood_in: number | bigint;
+  transparent_in: number | bigint;
 };
 
 /**
@@ -104,11 +97,8 @@ export async function signLegacyShield(
   // be transparent only, and every output must stay within our own wallet and land in a shielded
   // pool. A shielded-input self-send, or any transparent/foreign output, would otherwise pass an
   // ownership-only check while the dialog claims "transparent shielding".
-  const transparentIn = BigInt(summary.transparent_in ?? 0);
-  const shieldedIn =
-    BigInt(summary.sapling_in ?? 0) +
-    BigInt(summary.orchard_in ?? 0) +
-    BigInt(summary.ironwood_in ?? 0);
+  const transparentIn = BigInt(summary.transparent_in);
+  const shieldedIn = BigInt(summary.total_in) - transparentIn;
   const allOurs =
     summary.outputs.length > 0 && summary.outputs.every((o) => o.is_ours);
   const allOutputsShielded = summary.outputs.every(
@@ -129,51 +119,7 @@ export async function signLegacyShield(
     );
   }
 
-  // Surface any memo attached to an output. A genuine shield carries none; anything present is shown
-  // so the user can review it (binary/unsupported memos are already rejected by validation above).
-  const memos = summary.outputs
-    .map((o) => o.memo)
-    .filter((m): m is string => typeof m === 'string' && m.trim().length > 0);
-
-  const content = (
-    <Box>
-      <Heading>Shield legacy transparent funds</Heading>
-      <Text>Origin: {origin}</Text>
-      <Divider />
-      <Text>
-        ✓{' '}
-        <Bold>
-          This shields transparent funds within your own legacy account.
-        </Bold>{' '}
-        No funds leave your wallet.
-      </Text>
-      <Text>
-        Shielding <Bold>{`${zatsToZec(transparentIn)} ZEC`}</Bold> of
-        transparent funds into your shielded pool · Fee:{' '}
-        <Bold>{`${zatsToZec(summary.fee)} ZEC`}</Bold>
-      </Text>
-      {memos.length > 0 && (
-        <Text>
-          Memo: <Bold>{memos.join(' · ')}</Bold>
-        </Text>
-      )}
-      <Text>
-        <Bold>Next step:</Bold> once this transaction confirms, recover the
-        shielded funds to your portable account.
-      </Text>
-      <Text>
-        Expires at block: <Bold>{String(summary.expiry_height)}</Bold>
-      </Text>
-      <Text>
-        After you approve, your browser may freeze for a few minutes while the
-        transaction is proved. This is normal — keep the tab open until it
-        finishes.
-      </Text>
-      <Divider />
-      <Text>Raw PCZT</Text>
-      <Copyable value={pcztHexTring} />
-    </Box>
-  );
+  const content = buildLegacyShieldContent(summary, origin, pcztHexTring);
 
   const approved = await snap.request({
     method: 'snap_dialog',

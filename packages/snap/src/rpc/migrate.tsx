@@ -11,6 +11,7 @@ import {
   PORTABLE_DERIVATION_VERSION,
   type DerivationVersion,
 } from '../utils/getSeed';
+import { zatsToZec } from '../utils/pcztDisplay';
 import { mutateSnapState } from '../utils/snapStateLock';
 
 import { getSnapState } from './getSnapState';
@@ -124,7 +125,7 @@ export async function completeMigration(
     LEGACY_DERIVATION_VERSION,
   );
 
-  // Under the shared state lock so a concurrent setSnapState/setBirthdayBlock cannot read the
+  // Under the shared state lock so a concurrent setSnapState cannot read the
   // pre-switch state and later overwrite this derivationVersion back to the legacy value. Re-check
   // the marker here (the pre-dialog read is only a fast fail): the switch commits only if a recorded
   // sweep is still present under the lock, closing the gap between consent and the write. Also clears
@@ -148,13 +149,17 @@ export async function completeMigration(
 }
 
 /**
- * Flip to the portable (v2) account WITHOUT a sweep, for a legacy account that holds no funds.
+ * Flip to the portable (v2) account WITHOUT a sweep, for a legacy account that is empty or holds only
+ * dust that cannot pay the fee to move it (`residualZats`, as reported by the dApp).
  * No transaction moves money, so (unlike completeMigration) there is no sweep txid to bind to — the
  * confirmation dialog is the guard: it states plainly that nothing is moved and that any funds left in
  * the legacy account are hidden until recovered, so a funded user does not confirm. Refuses if already
  * on v2, or if a sweep is in flight (that switch must be finished, not bypassed).
  */
-export async function commitEmptySwitch(origin: string): Promise<boolean> {
+export async function commitEmptySwitch(
+  origin: string,
+  residualZats: number,
+): Promise<boolean> {
   const state = (await getSnapState()) as {
     derivationVersion?: number;
     pendingMigrationTxid?: unknown;
@@ -183,10 +188,19 @@ export async function commitEmptySwitch(origin: string): Promise<boolean> {
             This moves this wallet to the portable account, whose recovery
             phrase you can export. <Bold>No funds are moved.</Bold>
           </Text>
+          {residualZats > 0 ? (
+            <Text>
+              {origin} reports that your current (legacy) account holds{' '}
+              <Bold>{zatsToZec(residualZats)} ZEC</Bold>, too little to pay the
+              network fee to move it. It will stay there.
+            </Text>
+          ) : null}
           <Text>
-            Only confirm if your current (legacy) account is empty. Anything it
-            holds or later receives stays in the legacy account, hidden until
-            you recover it separately.
+            {residualZats > 0
+              ? 'Only confirm if that amount matches the balance you expect.'
+              : 'Only confirm if your current (legacy) account is empty.'}{' '}
+            Anything it holds or later receives stays in the legacy account,
+            hidden until you recover it separately.
           </Text>
         </Box>
       ),

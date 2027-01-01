@@ -1,40 +1,11 @@
 import { describe, it, expect } from '@jest/globals';
 
 import {
-  classifyMigration,
   assessMigrationSweep,
   type ActiveSweepOutput,
   type PortableSweepOutput,
   type PortableReceivers,
 } from './migrationDecision';
-
-describe('classifyMigration', () => {
-  it('returns "none" when there is no migration', () => {
-    expect(classifyMigration(null)).toBe('none');
-    expect(classifyMigration(undefined)).toBe('none');
-  });
-
-  it('returns "clean-self" only for a self-migration with no extras', () => {
-    expect(classifyMigration({ to_self: true, is_clean_path_a: true })).toBe(
-      'clean-self',
-    );
-  });
-
-  it('returns "not-self" when the funds do not go to the user, regardless of path', () => {
-    expect(classifyMigration({ to_self: false, is_clean_path_a: true })).toBe(
-      'not-self',
-    );
-    expect(classifyMigration({ to_self: false, is_clean_path_a: false })).toBe(
-      'not-self',
-    );
-  });
-
-  it('returns "self-with-extras" for a self-migration carrying extra payments', () => {
-    expect(classifyMigration({ to_self: true, is_clean_path_a: false })).toBe(
-      'self-with-extras',
-    );
-  });
-});
 
 describe('assessMigrationSweep', () => {
   const V2: PortableReceivers = {

@@ -12,9 +12,12 @@ import {
   evaluateMigrationPreflight,
   classifySweepStatus,
   classifyPostSweep,
+  isBelowFeeError,
+  type MigrationPreflightFacts,
 } from '../utils/migrationPreflight';
 import { zatsToZec } from '../utils/zatsToZec';
 import type { AccountBalanceReport } from '../utils/balanceDerivation';
+import { withSendLock } from '../utils/sendLock';
 import {
   persistPendingBroadcast,
   clearPendingBroadcast,
@@ -25,9 +28,8 @@ import {
   setPostSwitchResync,
   delPostSwitchResync,
   getPostSwitchBirthday,
-  setPostSwitchBirthday,
   delPostSwitchBirthday,
-  markPostSwitchBirthdayUncertain,
+  recordSwitchHeight,
   isPostSwitchBirthdayUncertain,
   clearPostSwitchBirthdayUncertain,
   getWalletIdentity,
@@ -35,10 +37,22 @@ import {
   addMigrationParticipant,
   delMigrationScopeFp,
 } from '../utils/pendingBroadcast';
+import { assertNoOutstandingSend } from '../utils/settlePendingBroadcasts';
 
 // Below this (the dust/marginal-fee floor) a note cannot be swept, so a tiny residual is
 // expected and must not block the switch; anything above means spendable funds remain.
 const MIGRATION_DUST_THRESHOLD_ZATS = 5_000;
+
+/** The wallet could not build a transaction because this balance does not cover its fee. */
+class BelowFeeError extends Error {
+  constructor(readonly pool: 'shielded' | 'transparent') {
+    super(`The ${pool} balance does not cover the network fee.`);
+  }
+}
+
+function rethrowBuildError(e: unknown, pool: BelowFeeError['pool']): never {
+  throw isBelowFeeError(e) ? new BelowFeeError(pool) : e;
+}
 
 // How long to wait for the sweep to be mined before giving up (the switch can still
 // be finished later via `finishSwitching`). Poll roughly every 8s. Budget set for
@@ -72,6 +86,8 @@ interface IUseMigration {
   migrationError: string | null;
   /** Advisory shown before migrating (e.g. an unshieldable transparent residual). */
   migrationWarning: string | null;
+  /** True when nothing can be moved (empty or dust only), so switching sends no transaction. */
+  switchWithoutSweep: boolean;
   /** True if a sweep was broadcast but the switch to v2 hasn't been committed yet. */
   hasPendingMigration: boolean;
 }
@@ -89,6 +105,7 @@ export const useMigration = (): IUseMigration => {
   const {
     shieldedBalance,
     unshieldedBalance,
+    shieldedDust,
     totalPending,
     isCached,
     loading: balanceLoading,
@@ -103,16 +120,42 @@ export const useMigration = (): IUseMigration => {
   // Advisory shown next to the migrate button before the user acts (e.g. an unshieldable
   // transparent residual that will stay in the legacy account). Derived from the same
   // preflight the sweep runs, so what the user sees matches what will happen.
-  const migrationWarning = useMemo(
-    () =>
+  // Balances the wallet refused to build a transaction for because they can't cover its fee (many tiny
+  // inputs cost more than the minimum). They count as dust until the balance changes.
+  const [belowFee, setBelowFee] = useState<{
+    shielded: number | null;
+    transparent: number | null;
+  }>({ shielded: null, transparent: null });
+
+  const evaluateBalances = useCallback(
+    (facts: MigrationPreflightFacts) =>
       evaluateMigrationPreflight({
+        ...facts,
+        transparentUneconomic: facts.unshieldedBalance === belowFee.transparent,
+        shieldedUneconomic: facts.shieldedBalance === belowFee.shielded,
+      }),
+    [belowFee],
+  );
+
+  const preflight = useMemo(
+    () =>
+      evaluateBalances({
         balanceLoading,
         isCached,
         totalPending,
         unshieldedBalance,
         shieldedBalance,
-      }).warning,
-    [balanceLoading, isCached, totalPending, unshieldedBalance, shieldedBalance],
+        shieldedDust,
+      }),
+    [
+      evaluateBalances,
+      balanceLoading,
+      isCached,
+      totalPending,
+      unshieldedBalance,
+      shieldedBalance,
+      shieldedDust,
+    ],
   );
 
   // Mirror the pending marker into Snap state so it survives clearing site data (which wipes
@@ -325,73 +368,83 @@ export const useMigration = (): IUseMigration => {
       if (!state.webWallet) throw new Error('Wallet is not ready.');
       setMigrationStatus(MigrationStatus.SHIELDING);
 
-      const accountData = await getAccountData();
-      const pczt = await state.webWallet.pczt_shield(account);
+      // Held until the shield is broadcast, not until it mines, so no other tab can build a
+      // transaction in between. Throws (nothing sent) if one is already active.
+      const shieldTxid = await withSendLock(async () => {
+        // Heal and clear any durable broadcast record first; refuse if an ordinary send is still
+        // outstanding, so this shield can't spend notes a pending payment already spent.
+        await assertNoOutstandingSend(state.webWallet!, flushDbToStoreOrThrow);
+        const accountData = await getAccountData();
+        const pczt = await state
+          .webWallet!.pczt_shield(account)
+          .catch((e) => rethrowBuildError(e, 'transparent'));
 
-      // Signed as an ordinary transaction (not the migration RPC): the destination is the
-      // legacy account's own shielded address, not the portable account.
-      const pcztHexTring = Buffer.from(pczt.serialize()).toString('hex');
-      const signedHex = (await invokeSnap({
-        method: 'signPczt',
-        params: {
-          pcztHexTring,
-          signDetails: {
-            recipient: accountData?.unifiedAddress ?? '',
-            amount: zatsToZec(unshieldedBalance).toFixed(8),
+        // Signed as an ordinary transaction (not the migration RPC): the destination is the
+        // legacy account's own shielded address, not the portable account.
+        const pcztHexTring = Buffer.from(pczt.serialize()).toString('hex');
+        const signedHex = (await invokeSnap({
+          method: 'signPczt',
+          params: {
+            pcztHexTring,
+            signDetails: {
+              recipient: accountData?.unifiedAddress ?? '',
+              amount: zatsToZec(unshieldedBalance).toFixed(8),
+            },
           },
-        },
-      })) as string;
-      const signedPczt = Pczt.from_bytes(
-        new Uint8Array(Buffer.from(signedHex, 'hex')),
-      );
-
-      const provedPczt = Pczt.from_bytes(
-        await provePcztInWorker(signedPczt.serialize()),
-      );
-
-      // Persist the proved shield durably before broadcasting, so an interrupted submit is
-      // recovered on reload rather than lost; mirrors the ordinary send path.
-      const reservationId = await persistPendingBroadcast(
-        provedPczt.serialize(),
-        account,
-        'shield',
-      );
-      let outcome: { status: string; txid: string; reason?: string };
-      try {
-        outcome = (await state.webWallet.pczt_send(provedPczt)) as {
-          status: string;
-          txid: string;
-          reason?: string;
-        };
-      } catch (sendErr) {
-        await clearPendingBroadcast(reservationId).catch(() => undefined);
-        throw sendErr;
-      }
-      try {
-        await flushDbToStoreOrThrow();
-        await clearPendingBroadcast(reservationId).catch(() => undefined);
-      } catch (flushErr) {
-        console.error(
-          'Migration: DB flush failed after shield; recovery record retained',
-          flushErr,
+        })) as string;
+        const signedPczt = Pczt.from_bytes(
+          new Uint8Array(Buffer.from(signedHex, 'hex')),
         );
-      }
 
-      if (outcome.status === 'broadcast_failed') {
-        // Stored and possibly on-chain: rebroadcast (idempotent) rather than abandon it.
-        console.warn('Migration: shield broadcast failed, may be on-chain:', outcome.reason);
+        const provedPczt = Pczt.from_bytes(
+          await provePcztInWorker(signedPczt.serialize()),
+        );
+
+        // Persist the proved shield durably before broadcasting, so an interrupted submit is
+        // recovered on reload rather than lost; mirrors the ordinary send path.
+        const reservationId = await persistPendingBroadcast(
+          provedPczt.serialize(),
+          account,
+          'shield',
+        );
+        let outcome: { status: string; txid: string; reason?: string };
         try {
-          await state.webWallet.rebroadcast_transaction(
-            new Uint8Array(Buffer.from(outcome.txid, 'hex')),
-          );
-        } catch (e) {
-          console.warn('Migration: shield rebroadcast attempt failed:', e);
+          outcome = (await state.webWallet!.pczt_send(provedPczt)) as {
+            status: string;
+            txid: string;
+            reason?: string;
+          };
+        } catch (sendErr) {
+          await clearPendingBroadcast(reservationId).catch(() => undefined);
+          throw sendErr;
         }
-      }
+        try {
+          await flushDbToStoreOrThrow();
+          await clearPendingBroadcast(reservationId).catch(() => undefined);
+        } catch (flushErr) {
+          console.error(
+            'Migration: DB flush failed after shield; recovery record retained',
+            flushErr,
+          );
+        }
+
+        if (outcome.status === 'broadcast_failed') {
+          // Stored and possibly on-chain: rebroadcast (idempotent) rather than abandon it.
+          console.warn('Migration: shield broadcast failed, may be on-chain:', outcome.reason);
+          try {
+            await state.webWallet!.rebroadcast_transaction(
+              new Uint8Array(Buffer.from(outcome.txid, 'hex')),
+            );
+          } catch (e) {
+            console.warn('Migration: shield rebroadcast attempt failed:', e);
+          }
+        }
+        return outcome.txid;
+      });
 
       // Wait for the shield to mine and then for the shielded note to become spendable.
       setMigrationStatus(MigrationStatus.AWAITING_SHIELD);
-      await waitForSweepMined(account, outcome.txid);
+      await waitForSweepMined(account, shieldTxid);
       await waitForNoPending();
     },
     [
@@ -434,6 +487,42 @@ export const useMigration = (): IUseMigration => {
       return null;
     }
   }, [state.webWallet]);
+
+  // The preflight's facts read straight from the wallet, or null if they can't be relied on: the switch
+  // must not be made on a balance that is missing blocks.
+  const readLiveFacts =
+    useCallback(async (): Promise<MigrationPreflightFacts | null> => {
+      if (!state.webWallet) return null;
+      try {
+        const summary = await state.webWallet.get_wallet_summary();
+        const report = summary?.account_balances?.[0]?.[1] as
+          | AccountBalanceReport
+          | undefined;
+        if (
+          !summary ||
+          !report ||
+          !(summary.chain_tip_height > 0) ||
+          !(summary.fully_scanned_height >= summary.chain_tip_height - 2)
+        ) {
+          return null;
+        }
+        return {
+          balanceLoading: false,
+          isCached: false,
+          totalPending:
+            (report.pending_change || 0) + (report.pending_spendable || 0),
+          unshieldedBalance: report.unshielded_balance || 0,
+          shieldedDust: report.shielded_dust || 0,
+          shieldedBalance:
+            (report.sapling_balance || 0) +
+            (report.orchard_balance || 0) +
+            (report.ironwood_balance || 0),
+        };
+      } catch (e) {
+        console.warn('Migration: could not read live balances', e);
+        return null;
+      }
+    }, [state.webWallet]);
 
   // Retire this migration's local markers (resolved through its own scope pointer): the resync marker,
   // the switch-height birthday, its uncertainty flag, and the scope record itself. Ownership-checked in
@@ -501,7 +590,7 @@ export const useMigration = (): IUseMigration => {
         // that may have failed to write) so the retry control cannot disappear on a failed rebuild.
         setHasPendingMigration(true);
         setMigrationError(
-          'Your funds are in your portable account and the switch is recorded, but refreshing your ' +
+          'The switch to your portable account is recorded, but refreshing your ' +
             'wallet did not finish. Use "Finish switching" to complete it — do not migrate again.',
         );
         setMigrationStatus(MigrationStatus.ERROR);
@@ -517,7 +606,7 @@ export const useMigration = (): IUseMigration => {
       console.error('Migration: post-switch rebuild threw', e);
       setHasPendingMigration(true);
       setMigrationError(
-        'Your funds are in your portable account and the switch is recorded, but refreshing your ' +
+        'The switch to your portable account is recorded, but refreshing your ' +
           'wallet did not finish. Use "Finish switching" to complete it — do not migrate again.',
       );
       setMigrationStatus(MigrationStatus.ERROR);
@@ -615,14 +704,13 @@ export const useMigration = (): IUseMigration => {
     legacySpendableShielded,
   ]);
 
-  // Switch an EMPTY legacy account straight to v2 with no sweep transaction. Lets a first-time user
-  // adopt portable keys without first receiving funds into a legacy address just to sweep them back.
+  // Switch a legacy account with nothing movable (empty, or only dust) to v2 with no transaction. Lets a
+  // first-time user adopt portable keys, and stops a tiny deposit from blocking the migration.
   const commitEmptySwitch = useCallback(async (): Promise<void> => {
-    // The Snap cannot read balances, so re-verify emptiness live right before the one-way flip: funds
-    // that arrived since the preflight must route through a real sweep, not be hidden by the switch.
-    const remaining = await legacySpendableShielded();
-    const decision = classifyPostSweep(remaining, MIGRATION_DUST_THRESHOLD_ZATS);
-    if (decision === 'unverifiable') {
+    // The Snap cannot read balances, so decide again from live ones right before the one-way flip: funds
+    // that arrived since the preflight must go through a real sweep, not be hidden by the switch.
+    const live = await readLiveFacts();
+    if (!live) {
       setMigrationError(
         'Could not verify your legacy account balance, so the switch was stopped. Wait for your ' +
           'wallet to finish syncing, then try again.',
@@ -630,10 +718,12 @@ export const useMigration = (): IUseMigration => {
       setMigrationStatus(MigrationStatus.ERROR);
       return;
     }
-    if (decision === 'partial-sweep') {
+    const decision = evaluateBalances(live);
+    if (!decision.allowed || !decision.emptySwitch) {
       setMigrationError(
-        `Your legacy account holds about ${zatsToZec(remaining ?? 0)} ZEC. Run the migration to ` +
-          'sweep it to your portable account, then switch.',
+        decision.error ??
+          `Your legacy account now holds about ${zatsToZec(live.shieldedBalance + live.unshieldedBalance).toFixed(8)} ` +
+            'ZEC, which can be moved. The switch was stopped. Start the migration again to move it.',
       );
       setMigrationStatus(MigrationStatus.ERROR);
       return;
@@ -642,30 +732,23 @@ export const useMigration = (): IUseMigration => {
     // Pin the marker scope to the current (legacy) identity and record a recent birthday BEFORE the
     // flip, so the post-switch rebuild onto v2 is resumable and scans from a recent height, not origin.
     await setMigrationScopeFp(await getWalletIdentity());
-    try {
-      const h = Number(await state.webWallet!.get_latest_block());
-      const recorded =
-        Number.isFinite(h) && h > 0 && (await setPostSwitchBirthday(h));
-      if (!recorded) await markPostSwitchBirthdayUncertain();
-    } catch (e) {
-      console.warn('Empty switch: could not record switch-height birthday', e);
-      await markPostSwitchBirthdayUncertain();
-    }
+    await recordSwitchHeight(() => state.webWallet!.get_latest_block());
 
     setMigrationStatus(MigrationStatus.STAMPING);
     const stamped = (await invokeSnap({
       method: 'commitEmptySwitch',
+      params: { residualZats: decision.residualZats },
     })) as boolean;
     if (!stamped) {
       // User declined the Snap confirmation. Nothing changed; let them retry via "Migrate".
       setMigrationError(
-        'The switch to your portable account was not confirmed. Use "Migrate" to try again.',
+        'The switch to your portable account was not confirmed. Nothing was changed.',
       );
       setMigrationStatus(MigrationStatus.ERROR);
       return;
     }
 
-    // The Snap is on v2 but the browser still holds the (empty) legacy wallet and owes a rebuild onto
+    // The Snap is on v2 but the browser still holds the legacy wallet and owes a rebuild onto
     // v2. Record it durably before the rebuild so a crash here resumes onto v2 (same as the swept path).
     if (!(await setPostSwitchResync())) {
       console.error(
@@ -681,7 +764,8 @@ export const useMigration = (): IUseMigration => {
     state.webWallet,
     invokeSnap,
     resyncOntoPortable,
-    legacySpendableShielded,
+    readLiveFacts,
+    evaluateBalances,
   ]);
 
   // Authoritative recovery signal, independent of the local IndexedDB markers and of any cached sweep
@@ -857,13 +941,6 @@ export const useMigration = (): IUseMigration => {
 
     // Pre-flight checks for a clear reason instead of a raw Rust error. The Rust sweep
     // also enforces these, but a readable message here avoids a confusing failure.
-    const preflight = evaluateMigrationPreflight({
-      balanceLoading,
-      isCached,
-      totalPending,
-      unshieldedBalance,
-      shieldedBalance,
-    });
     if (!preflight.allowed) {
       setMigrationError(preflight.error);
       return;
@@ -872,7 +949,7 @@ export const useMigration = (): IUseMigration => {
     try {
       setMigrationStatus(MigrationStatus.PREPARING);
 
-      // Empty account: flip straight to v2 with no sweep (no funds to move). Inside the try so an
+      // Nothing movable: flip straight to v2 with no sweep. Inside the try so an
       // unexpected throw still lands on the recoverable ERROR path.
       if (preflight.emptySwitch) {
         await commitEmptySwitch();
@@ -897,101 +974,110 @@ export const useMigration = (): IUseMigration => {
       await setMigrationScopeFp(await getWalletIdentity());
       // Capture the chain height now, before the sweep can be broadcast or mined: the portable (v2)
       // account holds nothing earlier, so this is a safe, recent birthday for the post-switch rebuild
-      // (kept off the legacy origin). The setter keeps the EARLIEST across attempts, so a follow-up
-      // sweep cannot push the rebuild past an earlier sweep's funds. Durable for resume after reload.
-      try {
-        const h = Number(await state.webWallet.get_latest_block());
-        // If the earliest height can't be durably recorded, mark it uncertain so the rebuild uses a
-        // conservative scan instead of trusting a later attempt's (larger) height, which could skip an
-        // earlier mined sweep's funds. markPostSwitchBirthdayUncertain latches an in-memory fallback if
-        // its own write also fails, so a failed mark is not silently lost this session.
-        const recorded =
-          Number.isFinite(h) && h > 0 && (await setPostSwitchBirthday(h));
-        if (!recorded) await markPostSwitchBirthdayUncertain();
-      } catch (e) {
-        console.warn('Migration: could not record switch-height birthday', e);
-        await markPostSwitchBirthdayUncertain();
-      }
-      // Full send-max sweep: moves the entire spendable shielded balance with an
-      // exact fee and no change, so nothing is stranded in the legacy account.
-      const pczt = await state.webWallet.pczt_sweep(account, toAddress);
-
-      setMigrationStatus(MigrationStatus.SIGNING);
-      // Signed via the migration RPC: the Snap re-derives v2 and refuses unless every
-      // output lands there. Signs with the active (v1) key that owns the spent notes.
-      const pcztHexTring = Buffer.from(pczt.serialize()).toString('hex');
-      const signedHex = (await invokeSnap({
-        method: 'signMigration',
-        params: { pcztHexTring },
-      })) as string;
-      const signedPczt = Pczt.from_bytes(
-        new Uint8Array(Buffer.from(signedHex, 'hex')),
-      );
-
-      setMigrationStatus(MigrationStatus.PROVING);
-      // Prove in a worker: the Sapling Groth16 prover uses Atomics.wait, illegal on main.
-      const provedPczt = Pczt.from_bytes(
-        await provePcztInWorker(signedPczt.serialize()),
-      );
-
-      setMigrationStatus(MigrationStatus.SENDING);
-      // Record the proved sweep durably BEFORE broadcasting, so an interrupted submit is recovered
-      // on next load (startup reconcile rebroadcasts it) instead of leaving a broadcast tx the app
-      // forgot. Mirrors the ordinary send path.
-      const reservationId = await persistPendingBroadcast(
-        provedPczt.serialize(),
-        account,
-        'sweep',
-      );
-      let outcome: { status: string; txid: string; reason?: string };
-      try {
-        outcome = (await state.webWallet.pczt_send(provedPczt)) as {
-          status: string;
-          txid: string;
-          reason?: string;
-        };
-      } catch (sendErr) {
-        // Pre-broadcast failure: nothing submitted, drop the now-stale recovery record.
-        await clearPendingBroadcast(reservationId).catch(() => undefined);
-        throw sendErr;
-      }
-      const txid = outcome.txid;
-      // Persist the sweep marker BEFORE clearing the reservation, so a tab closed in between still
-      // has a durable link to the sweep (the marker drives resume; the reservation drives rebroadcast
-      // — never a window with neither). The switch is NOT committed yet; only after it mines.
-      const markerDurable = await setPendingTxid(txid);
-      // Clear the recovery record only once the flush is confirmed AND the marker is durably stored.
-      // If the marker could not be persisted anywhere, keep the reservation: startup reconcile then
-      // rebroadcasts it and restores the marker from the rebroadcast txid, so the sweep is never
-      // left with neither record.
-      try {
-        await flushDbToStoreOrThrow();
-        if (markerDurable) {
-          await clearPendingBroadcast(reservationId).catch(() => undefined);
-        } else {
-          console.error(
-            'Migration: sweep marker not durably stored; keeping the recovery record for reconcile',
+      // (kept off the legacy origin). The EARLIEST is kept across attempts, so a follow-up sweep cannot
+      // push the rebuild past an earlier sweep's funds. Throws, before anything is built or signed, if
+      // it can't be durably saved.
+      await recordSwitchHeight(() => state.webWallet!.get_latest_block());
+      // Held from build to broadcast (not until it mines) so no other tab can build a transaction in
+      // between. Throws (nothing sent) if one is already active.
+      const txid = await withSendLock(async () => {
+        // Heal and clear durable broadcast records first (this also restores a sweep marker another
+        // tab left), and refuse if an ordinary send is still outstanding, so the sweep can't spend
+        // notes a pending payment already spent.
+        await assertNoOutstandingSend(state.webWallet!, flushDbToStoreOrThrow);
+        // Another tab may have broadcast its own sweep since the check at the top; replacing its
+        // marker with a second, conflicting sweep would leave the switch waiting on the wrong txid.
+        if (await getPendingTxid()) {
+          throw new Error(
+            'This wallet already has a migration in progress, started in another tab. Use ' +
+              '"Finish switching" to complete it.',
           );
         }
-      } catch (flushErr) {
-        console.error(
-          'Migration: DB flush failed after sweep; recovery record retained',
-          flushErr,
+
+        // Full send-max sweep: moves the entire spendable shielded balance with an
+        // exact fee and no change, so nothing is stranded in the legacy account.
+        const pczt = await state
+          .webWallet!.pczt_sweep(account, toAddress)
+          .catch((e) => rethrowBuildError(e, 'shielded'));
+
+        setMigrationStatus(MigrationStatus.SIGNING);
+        // Signed via the migration RPC: the Snap re-derives v2 and refuses unless every
+        // output lands there. Signs with the active (v1) key that owns the spent notes.
+        const pcztHexTring = Buffer.from(pczt.serialize()).toString('hex');
+        const signedHex = (await invokeSnap({
+          method: 'signMigration',
+          params: { pcztHexTring },
+        })) as string;
+        const signedPczt = Pczt.from_bytes(
+          new Uint8Array(Buffer.from(signedHex, 'hex')),
         );
-      }
 
-      // Sweep is stored and may be on-chain even if broadcast errored: rebroadcast it (idempotent)
-      // rather than treat it as unsent; waitForSweepMined won't commit the switch unless it mines.
-      if (outcome.status === 'broadcast_failed') {
-        console.warn('Migration: sweep broadcast failed, tx may still be on-chain:', outcome.reason);
+        setMigrationStatus(MigrationStatus.PROVING);
+        // Prove in a worker: the Sapling Groth16 prover uses Atomics.wait, illegal on main.
+        const provedPczt = Pczt.from_bytes(
+          await provePcztInWorker(signedPczt.serialize()),
+        );
+
+        setMigrationStatus(MigrationStatus.SENDING);
+        // Record the proved sweep durably BEFORE broadcasting, so an interrupted submit is recovered
+        // on next load (startup reconcile rebroadcasts it) instead of leaving a broadcast tx the app
+        // forgot. Mirrors the ordinary send path.
+        const reservationId = await persistPendingBroadcast(
+          provedPczt.serialize(),
+          account,
+          'sweep',
+        );
+        let outcome: { status: string; txid: string; reason?: string };
         try {
-          await state.webWallet.rebroadcast_transaction(
-            new Uint8Array(Buffer.from(txid, 'hex')),
-          );
-        } catch (e) {
-          console.warn('Migration: rebroadcast attempt failed:', e);
+          outcome = (await state.webWallet!.pczt_send(provedPczt)) as {
+            status: string;
+            txid: string;
+            reason?: string;
+          };
+        } catch (sendErr) {
+          // Pre-broadcast failure: nothing submitted, drop the now-stale recovery record.
+          await clearPendingBroadcast(reservationId).catch(() => undefined);
+          throw sendErr;
         }
-      }
+        const sweepTxid = outcome.txid;
+        // Persist the sweep marker BEFORE clearing the reservation, so a tab closed in between still
+        // has a durable link to the sweep (the marker drives resume; the reservation drives rebroadcast
+        // — never a window with neither). The switch is NOT committed yet; only after it mines.
+        const markerDurable = await setPendingTxid(sweepTxid);
+        // Clear the recovery record only once the flush is confirmed AND the marker is durably stored.
+        // If the marker could not be persisted anywhere, keep the reservation: startup reconcile then
+        // rebroadcasts it and restores the marker from the rebroadcast txid, so the sweep is never
+        // left with neither record.
+        try {
+          await flushDbToStoreOrThrow();
+          if (markerDurable) {
+            await clearPendingBroadcast(reservationId).catch(() => undefined);
+          } else {
+            console.error(
+              'Migration: sweep marker not durably stored; keeping the recovery record for reconcile',
+            );
+          }
+        } catch (flushErr) {
+          console.error(
+            'Migration: DB flush failed after sweep; recovery record retained',
+            flushErr,
+          );
+        }
+
+        // Sweep is stored and may be on-chain even if broadcast errored: rebroadcast it (idempotent)
+        // rather than treat it as unsent; waitForSweepMined won't commit the switch unless it mines.
+        if (outcome.status === 'broadcast_failed') {
+          console.warn('Migration: sweep broadcast failed, tx may still be on-chain:', outcome.reason);
+          try {
+            await state.webWallet!.rebroadcast_transaction(
+              new Uint8Array(Buffer.from(sweepTxid, 'hex')),
+            );
+          } catch (e) {
+            console.warn('Migration: rebroadcast attempt failed:', e);
+          }
+        }
+        return sweepTxid;
+      });
 
       // Wait for the sweep to be mined (not just broadcast) before switching. If it
       // expires or is dropped, we stay on v1 rather than switching to an empty v2.
@@ -1000,6 +1086,24 @@ export const useMigration = (): IUseMigration => {
 
       await commitSwitch(txid);
     } catch (error) {
+      if (error instanceof BelowFeeError) {
+        // Nothing was sent. Treat this exact balance as dust, so the page now warns that it will stay
+        // behind and the user can choose to continue without it.
+        const live = await readLiveFacts();
+        if (live) {
+          const { pool } = error;
+          const zats =
+            pool === 'shielded' ? live.shieldedBalance : live.unshieldedBalance;
+          setBelowFee((prev) => ({ ...prev, [pool]: zats }));
+          setMigrationError(
+            `Your ${pool} balance of ${zatsToZec(zats).toFixed(8)} ZEC is made up of amounts too ` +
+              'small to pay the network fee, so it was not moved. To continue and leave it in your ' +
+              'legacy account, start again.',
+          );
+          setMigrationStatus(MigrationStatus.ERROR);
+          return;
+        }
+      }
       const message = error instanceof Error ? error.message : String(error);
       console.error('Migration failed:', error);
       setMigrationError(message);
@@ -1012,7 +1116,8 @@ export const useMigration = (): IUseMigration => {
     finishSwitching,
     migrationStatus,
     migrationError,
-    migrationWarning,
+    migrationWarning: preflight.warning,
+    switchWithoutSweep: preflight.emptySwitch,
     hasPendingMigration,
   };
 };

@@ -17,6 +17,10 @@ pub struct AccountBalance {
     #[serde(default)]
     pub ironwood_balance: u64,
     pub unshielded_balance: u64,
+    /// Shielded notes each worth no more than the marginal fee. They can never be spent, so they are
+    /// in no other field. Absent (zero) in summaries produced before this field existed.
+    #[serde(default)]
+    pub shielded_dust: u64,
     /// Change from sent transactions waiting for mining confirmation
     pub pending_change: u64,
     /// Received notes waiting for required confirmations to become spendable
@@ -25,7 +29,16 @@ pub struct AccountBalance {
 
 impl From<zcash_client_backend::data_api::AccountBalance> for AccountBalance {
     fn from(balance: zcash_client_backend::data_api::AccountBalance) -> Self {
+        let shielded_dust = [
+            balance.sapling_balance(),
+            balance.orchard_balance(),
+            balance.ironwood_balance(),
+        ]
+        .into_iter()
+        .map(|pool| u64::from(pool.uneconomic_value()))
+        .sum();
         AccountBalance {
+            shielded_dust,
             sapling_balance: balance.sapling_balance().spendable_value().into(),
             orchard_balance: balance.orchard_balance().spendable_value().into(),
             ironwood_balance: balance.ironwood_balance().spendable_value().into(),
@@ -58,6 +71,29 @@ mod tests {
         // The other pools are untouched, so Ironwood is neither double counted nor dropped.
         assert_eq!(js.orchard_balance, 0);
         assert_eq!(js.sapling_balance, 0);
+    }
+
+    #[test]
+    fn dust_from_every_shielded_pool_is_reported_apart_from_spendable_value() {
+        let mut backend = BackendBalance::ZERO;
+        let dust = |v| move |b: &mut Balance| b.add_uneconomic_value(Zatoshis::const_from_u64(v));
+        backend
+            .with_sapling_balance_mut::<_, BalanceError>(dust(1))
+            .unwrap();
+        backend
+            .with_orchard_balance_mut::<_, BalanceError>(dust(20))
+            .unwrap();
+        backend
+            .with_ironwood_balance_mut::<_, BalanceError>(dust(300))
+            .unwrap();
+
+        let js = AccountBalance::from(backend);
+
+        assert_eq!(js.shielded_dust, 321);
+        assert_eq!(
+            js.sapling_balance + js.orchard_balance + js.ironwood_balance,
+            0
+        );
     }
 
     #[test]

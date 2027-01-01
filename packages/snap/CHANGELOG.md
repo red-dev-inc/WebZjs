@@ -21,8 +21,8 @@ All notable changes to the Zcash WebZjs Snap are documented here.
   label.
 - `setSnapStete`: strict schema; the derivation version can no longer be changed by a
   caller (the switch is gated by `completeMigration`).
-- `setBirthdayBlock` / sync start: the chain tip is validated and the start height is
-  clamped to NU5 on every path, preventing a scan-from-genesis denial of service.
+- Removed `setBirthdayBlock`: it saved the site's block height as the scan start even when
+  the user closed its dialog. Use `setSnapStete`, where raising the height needs approval.
 - `getViewingKey`, `getPortableAddress`, `exportZcashSecret`: network and account are
   no longer caller-supplied.
 - Input hardening: PCZT hex must be even length; `getViewingKey` no longer masks a

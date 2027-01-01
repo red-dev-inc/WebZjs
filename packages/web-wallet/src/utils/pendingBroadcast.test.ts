@@ -19,7 +19,12 @@ const { store, mockSet, mockGet, mockUpdate, mockDel } = vi.hoisted(() => {
   };
 });
 
-vi.mock('idb-keyval', () => ({
+const commit = vi.hoisted(() => ({ fail: false }));
+
+vi.mock('idb-keyval', async () => ({
+  createStore: (await import('../test/fakeIdbStore')).fakeCreateStore(store, {
+    failCommit: () => commit.fail,
+  }),
   set: mockSet,
   get: mockGet,
   update: mockUpdate,
@@ -47,6 +52,7 @@ import {
   markPostSwitchBirthdayUncertain,
   isPostSwitchBirthdayUncertain,
   clearPostSwitchBirthdayUncertain,
+  recordSwitchHeight,
   type PendingBroadcast,
 } from './pendingBroadcast';
 
@@ -345,6 +351,80 @@ describe('migration scope pin', () => {
   });
 });
 
+describe('claiming a fingerprint from two tabs', () => {
+  beforeEach(async () => {
+    for (const k of Object.keys(store)) delete store[k];
+    commit.fail = false;
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await setMigrationScopeFp('fp-legacyA');
+    await setMigrationScopeFp('fp-legacyB');
+  });
+
+  const claimAs = async (legacy: string) => {
+    // The identity is read when the call starts, so each claim acts for its own legacy wallet.
+    store['wallet-identity-fp'] = legacy;
+    const claim = addMigrationParticipant('fp-shared');
+    await Promise.resolve();
+    return claim;
+  };
+
+  it('lets exactly one of two simultaneous claims succeed', async () => {
+    mockGet.mockImplementationOnce(async () => 'fp-legacyA');
+    mockGet.mockImplementationOnce(async () => 'fp-legacyB');
+    const results = await Promise.all([
+      addMigrationParticipant('fp-shared'),
+      addMigrationParticipant('fp-shared'),
+    ]);
+    expect(results).toEqual([true, false]);
+    expect(store['migrationParticipant:main:fp-shared']).toBe('fp-legacyA');
+    expect(store['migrationScope:main:fp-legacyB']).toEqual({
+      canonical: 'fp-legacyB',
+      participants: ['fp-legacyB'],
+    });
+  });
+
+  it('cleaning up the winner leaves the other migration recoverable', async () => {
+    expect(await claimAs('fp-legacyA')).toBe(true);
+    expect(await claimAs('fp-legacyB')).toBe(false);
+    await setWalletIdentity('fp-legacyA');
+    await delMigrationScopeFp();
+    expect(store['migrationParticipant:main:fp-shared']).toBeUndefined();
+    await setWalletIdentity('fp-legacyB');
+    expect(await getMigrationScopeFp()).toBe('fp-legacyB');
+    expect(await addMigrationParticipant('fp-shared')).toBe(true);
+  });
+
+  it('writes neither the pointer nor the record when the save fails', async () => {
+    await setWalletIdentity('fp-legacyA');
+    commit.fail = true;
+    await expect(addMigrationParticipant('fp-shared')).rejects.toThrow(
+      'QuotaExceededError',
+    );
+    commit.fail = false;
+    expect(store['migrationParticipant:main:fp-shared']).toBeUndefined();
+    expect(store['migrationScope:main:fp-legacyA']).toEqual({
+      canonical: 'fp-legacyA',
+      participants: ['fp-legacyA'],
+    });
+  });
+
+  it('lists a participant whose pointer was saved without the record', async () => {
+    await setWalletIdentity('fp-legacyA');
+    store['migrationParticipant:main:fp-shared'] = 'fp-legacyA';
+    expect(await addMigrationParticipant('fp-shared')).toBe(true);
+    await delMigrationScopeFp();
+    expect(store['migrationParticipant:main:fp-shared']).toBeUndefined();
+  });
+
+  it('refuses to start a migration from a wallet that belongs to another one', async () => {
+    expect(await claimAs('fp-legacyA')).toBe(true);
+    await expect(setMigrationScopeFp('fp-shared')).rejects.toThrow(
+      'different migration',
+    );
+    expect(store['migrationParticipant:main:fp-shared']).toBe('fp-legacyA');
+  });
+});
+
 describe('post-switch birthday uncertainty', () => {
   beforeEach(async () => {
     for (const k of Object.keys(store)) delete store[k];
@@ -392,5 +472,29 @@ describe('post-switch birthday uncertainty', () => {
       return store[k];
     });
     expect(await isPostSwitchBirthdayUncertain()).toBe(true);
+  });
+
+  it('saves the height and leaves it certain when storage works', async () => {
+    await recordSwitchHeight(async () => 2_800_000n);
+    expect(await getPostSwitchBirthday()).toBe(2_800_000);
+    expect(await isPostSwitchBirthdayUncertain()).toBe(false);
+  });
+
+  it.each([
+    ['the height write fails', async () => 2_800_000n, true],
+    ['the height cannot be read', () => Promise.reject(new Error('offline')), false],
+    ['the height is not usable', async () => 0n, false],
+  ])('saves the uncertainty marker when %s', async (_name, height, failWrite) => {
+    if (failWrite) mockUpdate.mockRejectedValueOnce(new Error('quota'));
+    await recordSwitchHeight(height);
+    expect(store['postSwitchBirthdayUncertain:main:fp-x']).toBe('1');
+  });
+
+  it('throws when neither can be saved, so the caller sends nothing', async () => {
+    mockUpdate.mockRejectedValueOnce(new Error('quota'));
+    mockSet.mockRejectedValueOnce(new Error('quota'));
+    await expect(recordSwitchHeight(async () => 2_800_000n)).rejects.toThrow(
+      'nothing was sent',
+    );
   });
 });

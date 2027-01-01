@@ -35,13 +35,11 @@ pub struct PcztOutputSummary {
     pub value: u64,
     /// UTF-8 memo if present and decodable.
     pub memo: Option<String>,
-    /// `true` if this output is change / a self-send recognised via the IVK
-    /// (internal scope specifically).
+    /// `true` if this output is shielded change (our internal scope). Never set for a
+    /// transparent output: see `is_ours`.
     pub is_change: bool,
     /// `true` if this output pays one of *our own* addresses in any scope
     /// (internal change OR an external self-send). Superset of [`Self::is_change`].
-    /// Used by NU6.3 migration recognition to tell a self-migration from a
-    /// migration that would send funds to someone else.
     pub is_ours: bool,
     /// `true` if the displayed `(recipient, value)` is cryptographically bound
     /// to the note commitment that will be signed (Layer A.3), or is a
@@ -51,8 +49,8 @@ pub struct PcztOutputSummary {
 }
 
 /// NU6.3 Path-A migration recognition (ZIP 318 "Migrate Immediately"). Present on
-/// [`PcztSummary`] when a PCZT moves value into the Ironwood pool, so the Snap can
-/// render a migration-specific consent dialog (with the ZIP-315 public-amount
+/// [`PcztSummary`] when a PCZT moves the user's own shielded funds into their own
+/// Ironwood balance, so the Snap can render a migration-specific consent dialog (with the ZIP-315 public-amount
 /// warning) instead of the generic send view. All values in zatoshis.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationSummary {
@@ -62,14 +60,6 @@ pub struct MigrationSummary {
     /// The pool the migrated value is drawn from (e.g. `"orchard"`), recovered from
     /// the spends rather than assumed, so the dialog can state the real source.
     pub source_pool: String,
-    /// `true` iff every Ironwood output pays one of our own addresses
-    /// (self-migration). `false` is a hard red flag: the "migration" would send
-    /// funds to someone else — the dialog MUST warn loudly.
-    pub to_self: bool,
-    /// `true` iff this is a clean Path-A shape: exactly one Ironwood output and no
-    /// payments to other parties (any non-Ironwood output is change back to us).
-    /// The whole Orchard balance moving into a single Ironwood note.
-    pub is_clean_path_a: bool,
 }
 
 /// Human-verifiable summary of what a PCZT does. All values in zatoshis.
@@ -96,8 +86,8 @@ pub struct PcztSummary {
     pub expiry_height: u32,
     /// Committed nLockTime computed in-core from the PCZT; webzjs sets `0`, nonzero is refused.
     pub lock_time: u32,
-    /// Present iff this PCZT moves value into the Ironwood pool (a NU6.3 Path-A
-    /// migration). Drives the migration-specific consent dialog. `None` for
-    /// ordinary transactions.
+    /// Present iff this PCZT moves the user's own funds from an older shielded pool to
+    /// their own Ironwood balance (a NU6.3 Path-A migration). `None` for payments and
+    /// shields, including those delivered as Ironwood outputs.
     pub migration: Option<MigrationSummary>,
 }

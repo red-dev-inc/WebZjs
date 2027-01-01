@@ -7,6 +7,8 @@ export interface AccountBalanceReport {
   orchard_balance?: number;
   ironwood_balance?: number;
   unshielded_balance?: number;
+  /** Shielded notes too small to ever spend; counted in no other field. */
+  shielded_dust?: number;
   pending_change?: number;
   pending_spendable?: number;
 }
@@ -23,6 +25,8 @@ export type BalanceType = {
   shieldedBalance: number;
   /** Confirmed unshielded (transparent) balance */
   unshieldedBalance: number;
+  /** Shielded notes too small to ever spend; in none of the other balances */
+  shieldedDust: number;
   /** Total balance including pending (ZIP 315 "total balance") */
   totalBalance: number;
   /** Confirmed-only spendable balance (excludes pending) */
@@ -59,6 +63,7 @@ export function deriveBalances(
   const liveIronwood = report?.ironwood_balance || 0;
   const confirmedShielded = liveSapling + liveOrchard + liveIronwood;
   const confirmedUnshielded = report?.unshielded_balance || 0;
+  const shieldedDust = report?.shielded_dust || 0;
   const livePendingChange = report?.pending_change || 0;
   const livePendingSpendable = report?.pending_spendable || 0;
 
@@ -69,11 +74,13 @@ export function deriveBalances(
 
   const cachedTotal = cached ? cached.shielded + cached.unshielded : 0;
 
-  // 1. Live data available with non-zero total — use live.
-  if (report && liveTotal > 0) {
+  // 1. Live data available with any value — use live. Dust counts: it proves the wallet has loaded, so
+  //    a balance made up only of dust is not mistaken for one still recovering.
+  if (report && (liveTotal > 0 || shieldedDust > 0)) {
     return {
       shieldedBalance: confirmedShielded,
       unshieldedBalance: confirmedUnshielded,
+      shieldedDust,
       totalBalance: liveTotal,
       spendableBalance: confirmedTotal,
       saplingBalance: liveSapling,
@@ -94,6 +101,7 @@ export function deriveBalances(
     return {
       shieldedBalance: cached.shielded,
       unshieldedBalance: cached.unshielded,
+      shieldedDust,
       totalBalance: cachedTotal,
       spendableBalance: cachedTotal, // cache is from last known state
       saplingBalance: 0,
@@ -114,6 +122,7 @@ export function deriveBalances(
     return {
       shieldedBalance: confirmedShielded,
       unshieldedBalance: confirmedUnshielded,
+      shieldedDust,
       totalBalance: liveTotal,
       spendableBalance: confirmedTotal,
       saplingBalance: liveSapling,
@@ -133,6 +142,7 @@ export function deriveBalances(
   return {
     shieldedBalance: 0,
     unshieldedBalance: 0,
+    shieldedDust: 0,
     totalBalance: 0,
     spendableBalance: 0,
     saplingBalance: 0,

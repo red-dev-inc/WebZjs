@@ -21,6 +21,7 @@ export function TransferResult({
   resetForm,
   isShieldTransaction,
   errorMessage,
+  broadcastTxid,
   onRebroadcast,
 }: TransferResultProps): React.JSX.Element {
   const navigate = useNavigate();
@@ -78,11 +79,18 @@ export function TransferResult({
         }
         icon={<WarningSVG />}
       >
-        <Button
-          variant="primary"
-          onClick={() => onRebroadcast?.()}
-          label={'Rebroadcast transaction'}
-        />
+        {broadcastTxid && (
+          <>
+            <div className="text-center text-[#4f4f4f] text-sm font-['Roboto'] break-all">
+              Pending transaction: {broadcastTxid}
+            </div>
+            <Button
+              variant="primary"
+              onClick={() => onRebroadcast?.()}
+              label={'Rebroadcast transaction'}
+            />
+          </>
+        )}
         <Button
           variant="secondary"
           classNames="border-[#0e0e0e]"
@@ -91,6 +99,30 @@ export function TransferResult({
           }
           label={'Check status in Account Summary'}
         />
+      </TransactionStatusCard>
+
+    case PcztTransferStatus.SEND_BLOCKED:
+      // Nothing was built, so there is nothing to rebroadcast; every new attempt is checked again.
+      return <TransactionStatusCard
+        headText={`${actionWord} not started`}
+        statusMessage={errorMessage || 'Nothing was sent.'}
+        icon={<WarningSVG />}
+      >
+        <Button
+          variant="primary"
+          onClick={() =>
+            navigate('/dashboard/account-summary', { replace: true })
+          }
+          label={'Check status in Account Summary'}
+        />
+        {!isShieldTransaction && (
+          <Button
+            variant="secondary"
+            classNames="border-[#0e0e0e]"
+            onClick={() => resetForm()}
+            label={'Back to Transfer'}
+          />
+        )}
       </TransactionStatusCard>
 
     default:

@@ -778,7 +778,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1708,7 +1708,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2368,7 +2368,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2756,7 +2756,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3474,6 +3474,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "js-sys",
+ "nonempty",
  "orchard",
  "pczt",
  "rand 0.10.3",
@@ -3487,6 +3488,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "webzjs-common",
  "zcash_keys",
+ "zcash_note_encryption",
  "zcash_primitives",
  "zcash_protocol",
  "zcash_transparent",
@@ -3834,7 +3836,7 @@ dependencies = [
 [[package]]
 name = "zcash_client_memory"
 version = "0.0.0"
-source = "git+https://github.com/red-dev-inc/zcash_client_memory?rev=3dd43f92346a5275a4b88d66f9b269d7ab42f768#3dd43f92346a5275a4b88d66f9b269d7ab42f768"
+source = "git+https://github.com/red-dev-inc/zcash_client_memory?rev=af1620922d0d5436b3210144892c3bfeb4d3bf7d#af1620922d0d5436b3210144892c3bfeb4d3bf7d"
 dependencies = [
  "async-trait",
  "bip32",

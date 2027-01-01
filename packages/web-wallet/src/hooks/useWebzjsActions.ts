@@ -5,12 +5,10 @@ import { useMetaMaskContext } from '../context/MetamaskContext';
 import { useMetaMask } from './snaps/useMetaMask';
 import { useInvokeSnap } from './snaps/useInvokeSnap';
 import { useRequestSnap } from './snaps/useRequestSnap';
-import { Pczt, SeedFingerprint, WebWallet } from '@zcashcommunitygrants/webzjs-wallet';
+import { SeedFingerprint, WebWallet } from '@zcashcommunitygrants/webzjs-wallet';
 import {
   getPendingBroadcasts,
-  clearPendingBroadcast,
   setWalletIdentity,
-  setPendingMigrationTxid,
   setUncertainRecoveryFlag,
   getUncertainRecoveryFlag,
 } from '../utils/pendingBroadcast';
@@ -23,6 +21,8 @@ import {
   MIN_CONFIRMATIONS_UNTRUSTED,
 } from '../config/constants';
 import { SnapState } from '../types/snap';
+import { SendLockError, withSendLock } from '../utils/sendLock';
+import { settlePendingBroadcasts } from '../utils/settlePendingBroadcasts';
 import { resolveRebuildBirthday } from '../utils/rebuildBirthday';
 
 // Synchronous guard: prevents triggerRescan from overlapping with fullResync.
@@ -293,47 +293,21 @@ export function useWebZjsActions(): WebzjsActions {
     await set('wallet', bytes);
   }, [state.webWallet]);
 
-  // On load, resubmit any transaction whose broadcast may have been interrupted before its DB
-  // state was persisted. Rebroadcast is idempotent (a tx the network already has can't mine
-  // twice), so this restores the guard's evidence without risking a second payment. Kept on
-  // failure so a transient error retries next load rather than dropping the record.
+  // On load, recover any transaction whose broadcast may have been interrupted before its DB state
+  // was persisted, and retire the records of payments that have since been mined or expired. Under
+  // the send lock, so it can't act on a record another tab is still submitting; that tab, or the next
+  // send, settles it instead.
   const reconcilePendingBroadcast = useCallback(async () => {
-    if (!state.webWallet) return;
-    // Only this wallet's own reservations on this network (getPendingBroadcasts already scopes them).
-    const pending = await getPendingBroadcasts();
-    if (pending.length === 0) return;
-    const summary = await state.webWallet.get_wallet_summary();
-    const knownAccounts = new Set(
-      (summary?.account_balances ?? []).map(([id]: [number]) => id),
-    );
-    for (const record of pending) {
-      // Don't rebroadcast a record whose account isn't in the loaded wallet: it belongs to a
-      // different wallet that happens to share this storage, not an interrupted send of ours.
-      if (!knownAccounts.has(record.accountId)) continue;
-      try {
-        const pczt = Pczt.from_bytes(new Uint8Array(record.txBytes));
-        const outcome = (await state.webWallet.pczt_send(pczt)) as {
-          txid?: string;
-        };
-        await flushDbToStoreOrThrow();
-        // A migration sweep interrupted before its marker was saved: restore the marker from the
-        // rebroadcast txid so the switch can still be finished. Only drop the reservation once the
-        // marker is durably stored — otherwise keep it so the next load retries, rather than losing
-        // the sole remaining link to the sweep.
-        if (record.opType === 'sweep' && outcome?.txid) {
-          if (!(await setPendingMigrationTxid(outcome.txid))) {
-            console.warn(
-              'Recovery: could not restore sweep marker; keeping reservation for next load',
-            );
-            continue;
-          }
-        }
-        await clearPendingBroadcast(record.id);
-        console.info('Recovered an interrupted broadcast on load');
-      } catch (error) {
-        // Keep the record so a transient error retries next load rather than dropping evidence.
-        console.warn('Deferred pending-broadcast recovery:', error);
-      }
+    const wallet = state.webWallet;
+    if (!wallet) return;
+    if ((await getPendingBroadcasts()).length === 0) return;
+    try {
+      await withSendLock(() =>
+        settlePendingBroadcasts(wallet, flushDbToStoreOrThrow),
+      );
+    } catch (e) {
+      if (!(e instanceof SendLockError)) throw e;
+      console.info('Pending-broadcast recovery deferred:', e.message);
     }
   }, [state.webWallet, flushDbToStoreOrThrow]);
 

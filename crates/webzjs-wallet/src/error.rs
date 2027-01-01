@@ -92,9 +92,37 @@ pub enum Error {
     // could pay the recipient twice. The caller must rebroadcast that tx or wait. Holds its txid.
     #[error("A previous payment ({0}) is still pending and may already be on-chain. Rebroadcast that transaction, or wait for it to confirm or expire, before creating a new payment.")]
     PendingTransaction(String),
+    // The web wallet recognises this by its text (`parseInsufficientFunds`), so keep the two in step. It
+    // is a separate variant so that text quoted from a server or a debug dump can't pass for it.
+    #[error("Insufficient funds: available {available} zatoshis, required {required} zatoshis")]
+    InsufficientFunds { available: u64, required: u64 },
     // TODO: Remove this. It is just to help with the inability to handle the generic tests from LRZ at the moment
     #[error("An generic error occurred: {0}")]
     Generic(String),
+}
+
+impl Error {
+    /// Map a proposal error, keeping "the balance does not cover the fee" distinct from every other
+    /// failure, which `other` describes.
+    pub(crate) fn from_proposal<DE, TE, SE, FE, CE, N>(
+        e: zcash_client_backend::data_api::error::Error<DE, TE, SE, FE, CE, N>,
+        other: impl FnOnce(String) -> Error,
+    ) -> Self
+    where
+        zcash_client_backend::data_api::error::Error<DE, TE, SE, FE, CE, N>: std::fmt::Debug,
+    {
+        use zcash_client_backend::data_api::error::Error as Backend;
+        match e {
+            Backend::InsufficientFunds {
+                available,
+                required,
+            } => Error::InsufficientFunds {
+                available: available.into(),
+                required: required.into(),
+            },
+            e => other(format!("{e:?}")),
+        }
+    }
 }
 
 impl From<Error> for JsValue {
@@ -133,5 +161,34 @@ where
 {
     fn from(e: zcash_client_backend::sync::Error<A, B, C>) -> Self {
         Self::Sync(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zcash_client_backend::data_api::error::Error as Backend;
+    use zcash_protocol::value::Zatoshis;
+
+    use super::Error;
+
+    type ProposalError = Backend<String, String, String, String, String, u32>;
+
+    #[test]
+    fn only_the_backends_own_shortfall_is_reported_as_insufficient_funds() {
+        let short = ProposalError::InsufficientFunds {
+            available: Zatoshis::const_from_u64(14_000),
+            required: Zatoshis::const_from_u64(20_000),
+        };
+        // The exact text the web wallet parses.
+        assert_eq!(
+            Error::from_proposal(short, Error::Generic).to_string(),
+            "Insufficient funds: available 14000 zatoshis, required 20000 zatoshis"
+        );
+
+        let other = ProposalError::DataSource("InsufficientFunds { .. }".into());
+        assert!(matches!(
+            Error::from_proposal(other, Error::Generic),
+            Error::Generic(_)
+        ));
     }
 }

@@ -22,12 +22,14 @@ use std::str::FromStr;
 use wasm_bindgen::prelude::*;
 
 use orchard::keys::{FullViewingKey as OrchardFvk, Scope};
+use orchard::note_encryption::{IronwoodDomain, OrchardDomain};
 use pczt::roles::verifier::Verifier;
 use webzjs_common::{pool, MigrationSummary, Network, Pczt, PcztOutputSummary, PcztSummary};
 use zcash_keys::address::{Address, UnifiedAddress};
 use zcash_keys::encoding::AddressCodec;
-use zcash_transparent::address::TransparentAddress;
+use zcash_note_encryption::{try_output_recovery_with_pkd_esk, Domain, ShieldedOutput};
 use zcash_primitives::transaction::txid::{to_txid, TxIdDigester};
+use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::AccountPubKey;
 use zcash_transparent::pczt::Bip32Derivation;
 use zip32::AccountId;
@@ -110,6 +112,15 @@ const GRACE_ACTIONS: u64 = 2;
 /// conventional minimum is treated as an attempt to drain funds via the fee and
 /// is rejected even though ZIP-317 itself sets no upper bound.
 const FEE_CEILING_MULTIPLE: u64 = 1_000;
+/// Defense-in-depth ceiling on the transaction expiry height. The signer has no trusted chain
+/// tip, so this cannot be a tip-relative bound; it is a coarse absolute cap that rejects an
+/// expiry set so far out that the signed transaction would stay valid for many years (and could
+/// be withheld then broadcast). Mainnet is near height 2.9M (late 2026); at the NU7 target
+/// spacing (~25s, ~1.26M blocks/year) this leaves ~17 years of margin and cannot refuse a
+/// normally built transaction, since the wallet sets expiry at the chain tip plus a small delta.
+/// Revisit this constant (or replace it with a tip-relative check once the tip can be supplied)
+/// well before mainnet approaches it, around 2044.
+const MAX_PLAUSIBLE_EXPIRY_HEIGHT: u32 = 25_000_000;
 
 /// The accumulated result of walking a PCZT's bundles. [`pczt_describe_inner`]
 /// returns `summary`; [`pczt_validate_inner`] enforces the boolean invariants
@@ -228,6 +239,14 @@ pub fn pczt_validate_inner(
                 .into(),
         ));
     }
+    // An expiry set absurdly far out keeps the signed tx valid for years; refuse as above.
+    if a.summary.expiry_height > MAX_PLAUSIBLE_EXPIRY_HEIGHT {
+        return Err(Error::PcztValidate(format!(
+            "transaction expiry height ({}) is implausibly far in the future; it would stay \
+             valid for years, refusing to sign",
+            a.summary.expiry_height
+        )));
+    }
     // Undeterminable lock time (conflicting requirements) → unextractable tx; refuse.
     if a.lock_time_undeterminable {
         return Err(Error::PcztValidate(
@@ -302,7 +321,13 @@ pub fn decode_address_receivers(network: &str, address: &str) -> Result<String, 
         ),
         Address::Sapling(a) => (None, encode_sapling(&net, &a), None),
         Address::Transparent(a) => (None, None, Some(a.encode(&net))),
-        _ => (None, None, None),
+        // A TEX (ZIP-320) address is paid as a transparent P2PKH output, so match it against
+        // the transparent receiver exactly as the output encoder renders that output.
+        Address::Tex(data) => (
+            None,
+            None,
+            Some(TransparentAddress::PublicKeyHash(data).encode(&net)),
+        ),
     };
     // Address encodings are bech32m/base58 (no quotes or backslashes), so direct
     // interpolation is safe.
@@ -321,6 +346,15 @@ pub fn decode_address_receivers(network: &str, address: &str) -> Result<String, 
 // Each output's `user_address` holds the address the user entered. These helpers confirm
 // it pays the output's real (commitment-bound) receiver, so the Snap can show it to compare.
 
+/// Decode an address that will be shown exactly as supplied. The decoder ignores surrounding
+/// whitespace, which could push the address out of view in the dialog, so padding is refused.
+fn decode_displayable(network: &Network, user_address: &str) -> Option<Address> {
+    if user_address.trim() != user_address {
+        return None;
+    }
+    Address::decode(network, user_address)
+}
+
 /// True iff `user_address` decodes to an address whose Orchard receiver is `recipient`.
 fn user_address_pays_orchard(
     network: &Network,
@@ -328,7 +362,7 @@ fn user_address_pays_orchard(
     recipient: &orchard::Address,
 ) -> bool {
     matches!(
-        Address::decode(network, user_address),
+        decode_displayable(network, user_address),
         Some(Address::Unified(ua)) if ua.orchard() == Some(recipient)
     )
 }
@@ -339,107 +373,160 @@ fn user_address_pays_sapling(
     user_address: &str,
     recipient: &sapling::PaymentAddress,
 ) -> bool {
-    match Address::decode(network, user_address) {
+    match decode_displayable(network, user_address) {
         Some(Address::Unified(ua)) => ua.sapling() == Some(recipient),
         Some(Address::Sapling(a)) => *a == *recipient,
         _ => false,
     }
 }
 
-/// Longest memo we surface to the dialog; longer text is marked as truncated, never silently cut.
-const MEMO_DISPLAY_CAP: usize = 200;
-
 /// Outcome of decoding a memo for the trusted display.
 enum MemoDisplay {
     /// Empty memo: no row to show, not an error.
     None,
-    /// Displayable text (sanitized, and marked when truncated).
+    /// The full memo text, with line breaks and hidden characters escaped.
     Text(String),
     /// Non-text or unreadable memo we cannot faithfully display, so the signer can't vet it.
     Unsupported,
 }
 
-/// Decode a memo for display. Text is sanitized for one line (control chars fold to spaces, so a
-/// crafted memo can't forge extra dialog rows) and marked when over the cap; a non-text or
-/// unreadable memo is `Unsupported` so the signer is never shown a hidden payload as "no memo".
+/// True for characters that render as nothing, as an ambiguous blank, or that reorder the text
+/// around them, so a signer could not tell from the dialog that they are there.
+fn is_deceptive_char(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// Render the whole memo on one line. Line breaks and other deceptive characters are written as
+/// visible escapes, so a crafted memo can neither forge extra dialog rows nor hide or reorder text.
+/// A literal backslash is doubled, so typed text can't pass for an escape. The dialog renders text
+/// as markdown, so markdown metacharacters are backslash-escaped too: a memo cannot inject a masked
+/// link, emphasis, code span, heading, list/rule, entity, or email autolink into the signing prompt
+/// (the user still sees the literal characters, because markdown consumes the escaping backslash).
+/// Bare `scheme://` / `www.` autolinks have no escapable metacharacter, so they are broken
+/// separately by [`break_autolink_triggers`].
+fn escape_memo_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '`' | '*' | '_' | '~' | '[' | ']' | '(' | ')' | '!' | '<' | '>' | '#' | '&' | '-'
+            | '+' | '@' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if is_deceptive_char(c) => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    break_autolink_triggers(&out)
+}
+
+/// A GFM markdown renderer turns a bare `scheme://…` or `www.…` run into a clickable link with no
+/// markdown syntax at all, so neither is caught by the per-character escaping above. Break both
+/// trigger sequences by inserting a backslash: the renderer consumes it, so the text still shows
+/// the URL exactly as written, just not as a link. (Email autolinks are broken by escaping `@`.)
+fn break_autolink_triggers(s: &str) -> String {
+    // Break `://` (covers http/https and any scheme); `\/` renders as a literal `/`.
+    let scheme_broken = s.replace("://", ":\\/\\/");
+    // Break a `www.` prefix (any case) by escaping its dot; `\.` renders as a literal `.`.
+    let chars: Vec<char> = scheme_broken.chars().collect();
+    let mut out = String::with_capacity(scheme_broken.len() + 8);
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 3 < chars.len()
+            && chars[i].eq_ignore_ascii_case(&'w')
+            && chars[i + 1].eq_ignore_ascii_case(&'w')
+            && chars[i + 2].eq_ignore_ascii_case(&'w')
+            && chars[i + 3] == '.'
+        {
+            out.push(chars[i]);
+            out.push(chars[i + 1]);
+            out.push(chars[i + 2]);
+            out.push_str("\\.");
+            i += 4;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Decode a memo for display. Text is always shown in full (a memo is at most 512 bytes); a non-text
+/// or unreadable memo is `Unsupported` so the signer is never shown a hidden payload as "no memo".
 fn decode_memo(memo: &[u8; 512]) -> MemoDisplay {
     match zcash_protocol::memo::Memo::from_bytes(&memo[..]) {
         Ok(zcash_protocol::memo::Memo::Empty) => MemoDisplay::None,
-        Ok(zcash_protocol::memo::Memo::Text(text)) => {
-            let cleaned: String = text
-                .to_string()
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            let s = cleaned.trim();
-            let total = s.chars().count();
-            if total == 0 {
-                MemoDisplay::None
-            } else if total > MEMO_DISPLAY_CAP {
-                let shown: String = s.chars().take(MEMO_DISPLAY_CAP).collect();
-                MemoDisplay::Text(format!(
-                    "{shown}… (truncated; full memo is {total} characters)"
-                ))
-            } else {
-                MemoDisplay::Text(s.to_string())
-            }
-        }
+        Ok(zcash_protocol::memo::Memo::Text(text)) if text.is_empty() => MemoDisplay::None,
+        Ok(zcash_protocol::memo::Memo::Text(text)) => MemoDisplay::Text(escape_memo_text(&text)),
         // Future/Arbitrary bytes, or a malformed text memo: not safely displayable.
         _ => MemoDisplay::Unsupported,
     }
 }
 
-/// Prove the ciphertext decrypts to the signed note (recipient can detect it) + return its memo;
-/// `None` = tampered → refuse. Own outputs via IVK (Sender leaves change no OVK), else external OVK.
-fn recover_orchard_memo(
-    action: &orchard::pczt::Action,
-    ofvk: &OrchardFvk,
-    bundle_version: orchard::bundle::BundleVersion,
+/// Decrypt an output from the note it claims to create, exactly as its recipient would, and return
+/// the memo. `None` means the recipient could not detect the note.
+///
+/// The key comes from the note's own `(recipient, rseed)`, not from one of our viewing keys, so this
+/// works whichever pool's OVK the builder used (`OvkPolicy::Sender` picks it by the pool being spent
+/// from, not the output's) and whether or not the output has one at all. Recovery also checks the
+/// ephemeral key and the note commitment that will be signed.
+fn recover_memo<D: Domain<Memo = [u8; 512]>>(
+    domain: &D,
+    note: &D::Note,
+    output: &impl ShieldedOutput<D>,
 ) -> Option<[u8; 512]> {
-    for scope in [Scope::External, Scope::Internal] {
-        let ivk = orchard::keys::PreparedIncomingViewingKey::new(&ofvk.to_ivk(scope));
-        if let Ok(Some((_note, _addr, memo))) = action.decrypt_output_with_ivk(&ivk, bundle_version)
-        {
-            return Some(memo);
-        }
-    }
-    match action.recover_output_with_ovk(&ofvk.to_ovk(Scope::External), bundle_version) {
-        Ok(Some((_note, _addr, memo))) => Some(memo),
-        _ => None,
+    try_output_recovery_with_pkd_esk(domain, D::get_pk_d(note), D::derive_esk(note)?, output)
+        .map(|(_note, _addr, memo)| memo)
+}
+
+fn recover_orchard_memo(action: &orchard::pczt::Action, pool: &str) -> Option<[u8; 512]> {
+    let output = action.output();
+    let note = orchard::Note::from_parts(
+        (*output.recipient())?,
+        (*output.value())?,
+        orchard::note::Rho::from_bytes(&action.spend().nullifier().to_bytes()).into_option()?,
+        (*output.rseed())?,
+        *output.note_version(),
+    )
+    .into_option()?;
+    // Each pool has its own note-encryption domain.
+    if pool == pool::IRONWOOD {
+        recover_memo(&IronwoodDomain::for_pczt_action(action), &note, action)
+    } else {
+        recover_memo(&OrchardDomain::for_pczt_action(action), &note, action)
     }
 }
 
-/// Sapling [`recover_orchard_memo`]: rebuild the `OutputDescription` (recovery ignores the zk-proof,
-/// so a placeholder stands in) then check own outputs by IVK and external payments by OVK.
-fn recover_sapling_memo(
-    output: &sapling::pczt::Output,
-    dfvk: &sapling::zip32::DiversifiableFullViewingKey,
-) -> Option<[u8; 512]> {
-    let zkproof = output.zkproof().unwrap_or([0u8; 192]);
+fn recover_sapling_memo(output: &sapling::pczt::Output) -> Option<[u8; 512]> {
+    let note = sapling::Note::from_parts(
+        (*output.recipient())?,
+        (*output.value())?,
+        sapling::Rseed::AfterZip212((*output.rseed())?),
+    );
+    // Recovery ignores the zk-proof, so a placeholder stands in for one not yet made.
     let desc = sapling::bundle::OutputDescription::from_parts(
         output.cv().clone(),
         *output.cmu(),
         output.ephemeral_key().clone(),
         *output.enc_ciphertext(),
         *output.out_ciphertext(),
-        zkproof,
+        output.zkproof().unwrap_or([0u8; 192]),
     );
-    for scope in [Scope::External, Scope::Internal] {
-        let ivk = sapling::keys::PreparedIncomingViewingKey::new(&dfvk.to_ivk(scope));
-        if let Some((_note, _addr, memo)) = sapling::note_encryption::try_sapling_note_decryption(
-            &ivk,
-            &desc,
-            sapling::note_encryption::Zip212Enforcement::On,
-        ) {
-            return Some(memo);
-        }
-    }
-    sapling::note_encryption::try_sapling_output_recovery(
-        &dfvk.to_ovk(Scope::External),
-        &desc,
+    let domain = sapling::note_encryption::SaplingDomain::new(
         sapling::note_encryption::Zip212Enforcement::On,
-    )
-    .map(|(_note, _addr, memo)| memo)
+    );
+    recover_memo(&domain, &note, &desc)
 }
 
 /// True iff this Orchard spend is recoverable under `ofvk`.
@@ -494,12 +581,6 @@ fn analyze_orchard_like_bundle(
     ciphertext_unverifiable: &mut bool,
     memo_unsupported: &mut bool,
 ) -> u64 {
-    // Orchard pool (any protocol version) uses the Orchard note-encryption domain; Ironwood its own.
-    let bundle_version = if pool == pool::IRONWOOD {
-        orchard::bundle::BundleVersion::ironwood_v3()
-    } else {
-        orchard::bundle::BundleVersion::orchard_v3()
-    };
     // ZIP-317 logical actions, excluding fully-dummy padding the builder inserts
     // (both spend and output value 0). Such padding is invisible in the display
     // yet would otherwise inflate the fee band — see SECURITY_REPORT.md Finding 2.
@@ -554,15 +635,21 @@ fn analyze_orchard_like_bundle(
             None => {
                 *value_missing = true;
             }
-            Some(0) => {
-                // Genuine padding verifies; a tampered value-0 output is refused. Not shown either way.
-                if output.verify_note_commitment(spend).is_err() {
-                    *output_commitment_mismatch = true;
-                }
-            }
             Some(value) => {
                 // Bind the displayed (recipient, value) to the signed cmx.
                 let verified = output.verify_note_commitment(spend).is_ok();
+                // The memo, once the ciphertext is proven to be the one its recipient can decrypt.
+                let memo = recover_orchard_memo(action, pool).map(|m| decode_memo(&m));
+                if value == 0 {
+                    if !verified {
+                        *output_commitment_mismatch = true;
+                    }
+                    // Padding carries no memo, and the builder randomizes some padding ciphertexts.
+                    // A value-0 output that does carry one is a message to somebody, so it is shown.
+                    if matches!(memo, None | Some(MemoDisplay::None)) {
+                        continue;
+                    }
+                }
                 let recipient = output
                     .recipient()
                     .as_ref()
@@ -590,18 +677,13 @@ fn analyze_orchard_like_bundle(
                         None
                     }
                 };
-                // Prove the recipient can detect this output and surface its memo; an undecryptable
-                // ciphertext is refused.
-                let memo = match ofvk.and_then(|k| recover_orchard_memo(action, k, bundle_version))
-                {
-                    Some(m) => match decode_memo(&m) {
-                        MemoDisplay::None => None,
-                        MemoDisplay::Text(s) => Some(s),
-                        MemoDisplay::Unsupported => {
-                            *memo_unsupported = true;
-                            None
-                        }
-                    },
+                let memo = match memo {
+                    Some(MemoDisplay::None) => None,
+                    Some(MemoDisplay::Text(s)) => Some(s),
+                    Some(MemoDisplay::Unsupported) => {
+                        *memo_unsupported = true;
+                        None
+                    }
                     None => {
                         *ciphertext_unverifiable = true;
                         None
@@ -662,17 +744,17 @@ fn transparent_addr_is_ours(
     })
 }
 
-/// Recognize a NU6.3 Path-A migration (ZIP 318 "Migrate Immediately") from the
-/// per-output summary. Returns `Some` iff the PCZT creates any Ironwood output —
-/// i.e. it moves value into the Ironwood pool. In the current Path-A-only world
-/// (no Ironwood scanning/spending yet), an Ironwood output can only be a
-/// migration, so this recognition is exact; when Ironwood-to-Ironwood payments
-/// later exist this heuristic will need the caller's intent to disambiguate.
+/// Recognize a NU6.3 Path-A migration (ZIP 318 "Migrate Immediately"): the user moving their own
+/// Orchard or Sapling funds into their own Ironwood balance.
 ///
-/// The returned [`MigrationSummary`] drives the consent dialog; it does **not**
-/// gate signing — [`pczt_validate_inner`] already enforces the hard safety
-/// invariants (spends are ours, value balances / turnstile identity holds, every
-/// output is commitment-bound, fee is sane) for migrations as for any PCZT.
+/// Since NU6.3 every payment to an Orchard receiver is delivered as an Ironwood output, and change and
+/// shielded coins land there too, so an Ironwood output alone says nothing about intent. It is a
+/// migration only if value is spent from an older shielded pool, every output is ours, and value
+/// reaches one of our own addresses other than as change. Anything else is described as the payment
+/// or shield it is; the dialog discloses the public pool crossing either way.
+///
+/// This drives the wording only. It does **not** gate signing: [`pczt_validate_inner`] enforces the
+/// safety invariants for migrations as for any PCZT.
 fn detect_migration(
     outputs: &[PcztOutputSummary],
     orchard_in: u64,
@@ -680,38 +762,19 @@ fn detect_migration(
     transparent_in: u64,
     ironwood_in: u64,
 ) -> Option<MigrationSummary> {
-    let ironwood: Vec<&PcztOutputSummary> = outputs
-        .iter()
-        .filter(|o| o.pool == pool::IRONWOOD)
-        .collect();
-    if ironwood.is_empty() {
+    if !outputs.iter().all(|o| o.is_ours) || (orchard_in == 0 && sapling_in == 0) {
         return None;
     }
-    // A migration moves value *into* Ironwood from another pool; a (future)
-    // Ironwood-to-Ironwood payment that nets no new value in is not one.
-    let ironwood_out: u64 = ironwood
-        .iter()
-        .map(|o| o.value)
-        .fold(0, u64::saturating_add);
-    if ironwood_out <= ironwood_in {
+    let ironwood = || outputs.iter().filter(|o| o.pool == pool::IRONWOOD);
+    let sum = |it: &mut dyn Iterator<Item = &PcztOutputSummary>| {
+        it.map(|o| o.value).fold(0, u64::saturating_add)
+    };
+    // The migrated amount is the value landing in Ironwood, excluding change.
+    let amount = sum(&mut ironwood().filter(|o| !o.is_change));
+    if amount == 0 || sum(&mut ironwood()) <= ironwood_in {
         return None;
     }
-    // The migrated amount is the value landing in Ironwood, excluding change back to us.
-    let amount = ironwood
-        .iter()
-        .filter(|o| !o.is_change)
-        .map(|o| o.value)
-        .fold(0u64, u64::saturating_add);
-    // Self-migration iff every Ironwood output pays one of our own addresses.
-    let to_self = ironwood.iter().all(|o| o.is_ours);
-    // Clean Path A: the whole balance into a single Ironwood note, with any other
-    // output being change back to us — no third-party payments riding along.
-    let others_all_ours = outputs
-        .iter()
-        .filter(|o| o.pool != pool::IRONWOOD)
-        .all(|o| o.is_ours);
-    let is_clean_path_a = ironwood.len() == 1 && others_all_ours;
-    // Report the real source pool (the one actually being spent), not an assumption.
+    // Report the real source pool (the one mostly being spent), not an assumption.
     let source_pool = [
         (pool::ORCHARD, orchard_in),
         (pool::SAPLING, sapling_in),
@@ -719,15 +782,11 @@ fn detect_migration(
     ]
     .into_iter()
     .max_by_key(|(_, v)| *v)
-    .filter(|(_, v)| *v > 0)
-    .map(|(name, _)| name)
-    .unwrap_or(pool::ORCHARD)
+    .map(|(name, _)| name)?
     .to_string();
     Some(MigrationSummary {
         amount,
         source_pool,
-        to_self,
-        is_clean_path_a,
     })
 }
 
@@ -876,14 +935,18 @@ fn analyze(
                     None => {
                         value_missing = true;
                     }
-                    Some(0) => {
-                        // Genuine padding verifies; a hidden value-0 output (real cmu) is refused. Not shown either way.
-                        if output.verify_note_commitment().is_err() {
-                            output_commitment_mismatch = true;
-                        }
-                    }
                     Some(value) => {
                         let verified = output.verify_note_commitment().is_ok();
+                        // As for Orchard: padding is skipped, a value-0 output with a memo is shown.
+                        let memo = recover_sapling_memo(output).map(|m| decode_memo(&m));
+                        if value == 0 {
+                            if !verified {
+                                output_commitment_mismatch = true;
+                            }
+                            if matches!(memo, None | Some(MemoDisplay::None)) {
+                                continue;
+                            }
+                        }
                         let addr = output.recipient();
                         let recipient = addr.as_ref().and_then(|a| encode_sapling(&network, a));
                         // Change = the note pays back to one of our own internal (change)
@@ -900,8 +963,14 @@ fn analyze(
                                 })
                             })
                             .unwrap_or(false);
+                        let is_ours = is_change
+                            || addr.as_ref().is_some_and(|a| {
+                                sdfvk.is_some_and(|dfvk| {
+                                    dfvk.diversified_address(*a.diversifier()).as_ref() == Some(a)
+                                })
+                            });
                         // Surface the user's address only for a verified payment to someone else.
-                        let user_address = if is_change {
+                        let user_address = if is_ours {
                             None
                         } else {
                             let ua = output.user_address().clone();
@@ -916,16 +985,13 @@ fn analyze(
                                 None
                             }
                         };
-                        // Same ciphertext + memo check as Orchard; an undecryptable output refuses.
-                        let memo = match sdfvk.and_then(|k| recover_sapling_memo(output, k)) {
-                            Some(m) => match decode_memo(&m) {
-                                MemoDisplay::None => None,
-                                MemoDisplay::Text(s) => Some(s),
-                                MemoDisplay::Unsupported => {
-                                    memo_unsupported = true;
-                                    None
-                                }
-                            },
+                        let memo = match memo {
+                            Some(MemoDisplay::None) => None,
+                            Some(MemoDisplay::Text(s)) => Some(s),
+                            Some(MemoDisplay::Unsupported) => {
+                                memo_unsupported = true;
+                                None
+                            }
                             None => {
                                 ciphertext_unverifiable = true;
                                 None
@@ -939,11 +1005,7 @@ fn analyze(
                             value,
                             memo,
                             is_change,
-                            // We only positively detect the internal (change) scope for
-                            // Sapling here; treat that as the extent of "ours". A
-                            // Path-A migration carries no Sapling outputs, so this only
-                            // affects the conservative `is_clean_path_a` check.
-                            is_ours: is_change,
+                            is_ours,
                             verified,
                         });
                     }
@@ -984,8 +1046,11 @@ fn analyze(
                 // recovered address is bound directly — `verified = true`.
                 let addr = TransparentAddress::from_script_pubkey(output.script_pubkey());
                 let recipient = addr.map(|addr| addr.encode(&network));
-                // Change = the coin pays back to one of our own transparent keys.
-                let is_change = addr
+                // Never reported as change, even when it pays one of our keys: the wallet always returns
+                // change to a shielded pool, the check accepts any path under our account (including
+                // addresses the wallet does not watch), and the amount is public. So it is shown as a
+                // payment, with its address.
+                let is_ours = addr
                     .map(|addr| {
                         transparent_addr_is_ours(&network, tfvk, &addr, output.bip32_derivation())
                     })
@@ -999,10 +1064,8 @@ fn analyze(
                     user_address: None,
                     value,
                     memo: None,
-                    is_change,
-                    // `is_change` here already means "pays one of our transparent
-                    // keys", i.e. ours.
-                    is_ours: is_change,
+                    is_change: false,
+                    is_ours,
                     // Unrecoverable (non-standard) script has no displayable recipient,
                     // so mark it unverified for pczt_validate_inner to refuse.
                     verified: addr.is_some(),
@@ -1081,7 +1144,6 @@ mod migration_tests {
             m.amount, 90_000,
             "change must not count toward the migrated amount"
         );
-        assert!(m.to_self);
         assert_eq!(m.source_pool, pool::ORCHARD);
     }
 
@@ -1100,8 +1162,110 @@ mod migration_tests {
     }
 
     #[test]
+    fn paying_someone_is_not_a_migration() {
+        // An Orchard-funded payment to a unified address, delivered as an Ironwood output.
+        let to_them = out(pool::IRONWOOD, 90_000, false, false);
+        assert!(detect_migration(&[to_them], 100_000, 0, 0, 0).is_none());
+        // Paying a transparent address, with the change going to Ironwood.
+        let outputs = vec![
+            out(pool::TRANSPARENT, 40_000, false, false),
+            out(pool::IRONWOOD, 50_000, true, true),
+        ];
+        assert!(detect_migration(&outputs, 0, 100_000, 0, 0).is_none());
+    }
+
+    #[test]
+    fn shielding_is_not_a_migration() {
+        let outputs = vec![
+            out(pool::IRONWOOD, 40_000, true, true),
+            out(pool::IRONWOOD, 40_000, true, true),
+        ];
+        assert!(detect_migration(&outputs, 0, 0, 100_000, 0).is_none());
+    }
+
+    #[test]
     fn no_migration_without_ironwood_outputs() {
         let outputs = vec![out(pool::ORCHARD, 10_000, false, false)];
         assert!(detect_migration(&outputs, 20_000, 0, 0, 0).is_none());
+    }
+
+    fn shown(text: &str) -> String {
+        let mut memo = [0u8; 512];
+        memo[..text.len()].copy_from_slice(text.as_bytes());
+        match decode_memo(&memo) {
+            MemoDisplay::Text(s) => s,
+            _ => panic!("expected a displayable text memo"),
+        }
+    }
+
+    #[test]
+    fn a_maximum_length_memo_is_shown_in_full() {
+        let ascii = "x".repeat(512);
+        assert_eq!(shown(&ascii), ascii);
+        let multibyte = "é".repeat(256);
+        assert_eq!(shown(&multibyte), multibyte);
+    }
+
+    #[test]
+    fn hidden_and_reordering_characters_are_escaped() {
+        assert_eq!(shown("a\nb\r\tc"), "a\\nb\\r\\tc");
+        assert_eq!(shown("a\u{202E}b\u{200B}c"), "a\\u{202e}b\\u{200b}c");
+        assert_eq!(shown("a\u{00A0}b"), "a\\u{a0}b");
+        // Text typed to look like an escape stays distinguishable from a real one.
+        assert_eq!(shown("a\\nb"), "a\\\\nb");
+    }
+
+    #[test]
+    fn a_whitespace_only_memo_is_not_hidden() {
+        assert_eq!(shown("  "), "  ");
+        assert_eq!(shown("\n"), "\\n");
+    }
+
+    #[test]
+    fn markdown_metacharacters_are_escaped() {
+        // A masked link cannot be injected into the markdown-rendered dialog; the scheme
+        // separator is broken too, so the link target is not even a bare autolink.
+        assert_eq!(
+            shown("see [here](http://evil.example)"),
+            "see \\[here\\]\\(http:\\/\\/evil.example\\)"
+        );
+        // Emphasis, code and strikethrough are shown literally, not interpreted.
+        assert_eq!(shown("*b* _i_ `c` ~s~"), "\\*b\\* \\_i\\_ \\`c\\` \\~s\\~");
+        // Angle autolinks, images and headings cannot restyle or re-link the prompt.
+        assert_eq!(
+            shown("<http://evil.example>"),
+            "\\<http:\\/\\/evil.example\\>"
+        );
+        assert_eq!(shown("# Big ![x](y)"), "\\# Big \\!\\[x\\]\\(y\\)");
+    }
+
+    #[test]
+    fn bare_autolinks_cannot_become_clickable_links() {
+        // A GFM renderer would turn a bare scheme URL, `www.` run or email into a clickable
+        // link with no markdown syntax; each trigger is broken so it renders as inert text.
+        assert_eq!(
+            shown("pay https://evil.example now"),
+            "pay https:\\/\\/evil.example now"
+        );
+        assert_eq!(shown("visit www.evil.example"), "visit www\\.evil.example");
+        assert_eq!(shown("WwW.evil"), "WwW\\.evil");
+        assert_eq!(shown("mail a@b.example"), "mail a\\@b.example");
+    }
+
+    #[test]
+    fn entities_and_block_markers_are_escaped() {
+        // `&` is escaped so an HTML entity cannot decode to a character the memo does not contain.
+        assert_eq!(shown("A &amp; B"), "A \\&amp; B");
+        // List and thematic-break markers cannot forge a rule or an authoritative bullet.
+        assert_eq!(shown("--- - +"), "\\-\\-\\- \\- \\+");
+    }
+
+    #[test]
+    fn multibyte_text_is_shown_faithfully() {
+        // Non-ASCII scripts and emoji are not deceptive characters and are shown unchanged, so a
+        // memo in any language is surfaced exactly as written.
+        assert_eq!(shown("日本語のメモ"), "日本語のメモ");
+        assert_eq!(shown("gm 😀 gm"), "gm 😀 gm");
+        assert_eq!(shown("Привет, мир"), "Привет, мир");
     }
 }

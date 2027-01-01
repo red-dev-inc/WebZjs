@@ -1,12 +1,4 @@
 import {
-  Bold,
-  Box,
-  Copyable,
-  Divider,
-  Heading,
-  Text,
-} from '@metamask/snaps-sdk/jsx';
-import {
   SeedFingerprint,
   UnifiedSpendingKey,
   pczt_describe,
@@ -28,13 +20,9 @@ import {
   assessMigrationSweep,
   type PortableReceivers,
 } from '../utils/migrationDecision';
-import {
-  assessMigrationDisclosure,
-  capitalizePool,
-  zatsToZec,
-} from '../utils/pcztDisplay';
 
 import { armMigrationSweep } from './migrate';
+import { buildSweepContent } from './signDialogContent';
 
 export type SignMigrationParams = {
   pcztHexTring: string;
@@ -57,10 +45,10 @@ type PcztSummary = {
   total_in: number | bigint;
   total_out: number | bigint;
   fee: number | bigint;
-  sapling_in?: number | bigint;
-  orchard_in?: number | bigint;
-  ironwood_in?: number | bigint;
-  transparent_in?: number | bigint;
+  sapling_in: number | bigint;
+  orchard_in: number | bigint;
+  ironwood_in: number | bigint;
+  transparent_in: number | bigint;
   expiry_height: number;
   lock_time: number;
   migration: unknown;
@@ -140,113 +128,15 @@ export async function signSweepToPortable(
     v2Receivers,
   );
 
-  // Per-source breakdown + conditional public-exposure note, from the PCZT-derived per-pool input
-  // AND output amounts (never a caller-supplied figure) plus the fee, so the disclosed figure is the
-  // net value that actually becomes public and the signed per-pool balances the chain reveals.
-  const sumOutputs = (pool: string): bigint =>
-    active.outputs
-      .filter((o) => o.pool === pool)
-      .reduce((acc, o) => acc + BigInt(o.value), 0n);
-  const disclosure = assessMigrationDisclosure(
-    {
-      sapling: BigInt(active.sapling_in ?? 0),
-      orchard: BigInt(active.orchard_in ?? 0),
-      ironwood: BigInt(active.ironwood_in ?? 0),
-      transparent: BigInt(active.transparent_in ?? 0),
-    },
-    {
-      sapling: sumOutputs('sapling'),
-      orchard: sumOutputs('orchard'),
-      ironwood: sumOutputs('ironwood'),
-      transparent: sumOutputs('transparent'),
-    },
-    BigInt(active.fee),
-  );
-  const sourceRows = disclosure.sources.map((s) => (
-    <Text>
-      {`  ${capitalizePool(s.pool)} balance: `}
-      <Bold>{`${zatsToZec(s.zats)} ZEC`}</Bold>
-    </Text>
-  ));
-  // Signed per-pool balances the turnstiles reveal on-chain (+ leaves the pool, − enters it).
-  const netRows = disclosure.netChanges.map((c) => (
-    <Text>
-      {`  ${capitalizePool(c.pool)}: `}
-      <Bold>{`${c.net > 0n ? '−' : '+'}${zatsToZec(c.net > 0n ? c.net : -c.net)} ZEC`}</Bold>
-      {c.net > 0n ? ' leaves' : ' enters'}
-    </Text>
-  ));
-  // Surface any output memo (a plain sweep carries none; unsupported memos are rejected upstream).
-  const memos = active.outputs
-    .map((o) => o.memo)
-    .filter((m): m is string => typeof m === 'string' && m.trim().length > 0);
-  let privacySentence: string;
-  if (disclosure.onlyFeePublic) {
-    privacySentence = `this stays within one shielded pool, so only the network fee (${zatsToZec(active.fee)} ZEC) is revealed on-chain — the amount moved stays shielded.`;
-  } else {
-    const parts = [
-      `about ${zatsToZec(disclosure.publicZats)} ZEC of this consolidation is visible on the public blockchain (beyond the ${zatsToZec(active.fee)} ZEC fee).`,
-    ];
-    if (disclosure.transparentZats > 0n) {
-      parts.push(
-        `Your transparent balance (${zatsToZec(disclosure.transparentZats)} ZEC) is already public.`,
-      );
-    }
-    if (disclosure.crossesPools) {
-      parts.push(
-        'Moving shielded funds between pools reveals the amount crossing on-chain.',
-      );
-    }
-    privacySentence = parts.join(' ');
-  }
-
-  const content = (
-    <Box>
-      <Heading>{heading}</Heading>
-      <Text>Origin: {origin}</Text>
-      <Divider />
-      <Text>
-        ✓ <Bold>Destination verified as your own portable account.</Bold> The
-        Snap derived it and confirmed every payment lands there.
-      </Text>
-      <Text>
-        Destination ({destinationPools.map(capitalizePool).join(', ')}):
-      </Text>
-      <Copyable value={v2Address} />
-      <Text>Moving from:</Text>
-      {sourceRows}
-      <Text>
-        Into your portable account:{' '}
-        <Bold>{`${zatsToZec(sweptToPortable)} ZEC`}</Bold> · Fee:{' '}
-        <Bold>{`${zatsToZec(active.fee)} ZEC`}</Bold>
-      </Text>
-      {memos.length > 0 && (
-        <Text>
-          Memo: <Bold>{memos.join(' · ')}</Bold>
-        </Text>
-      )}
-      {disclosure.crossesPools && (
-        <Box>
-          <Text>Public on-chain (per pool, after the fee):</Text>
-          {netRows}
-        </Box>
-      )}
-      <Text>
-        <Bold>Privacy:</Bold> {privacySentence}
-      </Text>
-      <Text>
-        Expires at block: <Bold>{String(active.expiry_height)}</Bold>
-      </Text>
-      <Text>
-        After you approve, your browser may freeze for a few minutes while the
-        transaction is proved. This is normal — keep the tab open until it
-        finishes.
-      </Text>
-      <Divider />
-      <Text>Raw PCZT</Text>
-      <Copyable value={pcztHexTring} />
-    </Box>
-  );
+  const content = buildSweepContent({
+    active,
+    origin,
+    pcztHexTring,
+    heading,
+    v2Address,
+    destinationPools,
+    sweptToPortable,
+  });
 
   const approved = await snap.request({
     method: 'snap_dialog',

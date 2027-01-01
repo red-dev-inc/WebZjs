@@ -24,7 +24,7 @@
 //!
 //! NU6.3 adds the Ironwood pool; a "migration" moves funds Orchard→Ironwood. The
 //! migration tests below check that such a transaction is described, recognised
-//! (with a self-vs-foreign flag for the consent dialog), and validated.
+//! (and told apart from a payment delivered in the Ironwood pool), and validated.
 //!
 //! ─────────────────────────────────────────────────────────────────────────────
 //! HOW EACH TEST WORKS (the shape is always the same)
@@ -40,12 +40,15 @@
 //! these tests need no browser, WASM, or network. Expected addresses are RECOMPUTED
 //! from the fixed seeds (see `attacker_addr` / `bridge_*_addr`), never hardcoded.
 //!
-//! Run all:  `cargo test -p webzjs-keys --test spoof_pczt`   (expect 10 passed)
+//! Run all:  `cargo test -p webzjs-keys --test spoof_pczt`
 //! The binary fixtures are (re)built by `tests/gen_fixtures.rs`:
 //!   `cargo test -p webzjs-keys --test gen_fixtures -- --ignored`
 //! See `TESTING_GUIDE.md` at the repo root for a full walkthrough.
 
 use pczt::roles::redactor::Redactor;
+use pczt::roles::signer::Signer;
+use pczt::roles::verifier::Verifier;
+use std::convert::Infallible;
 use std::str::FromStr;
 use webzjs_common::{Network, PcztSummary};
 use webzjs_keys::{pczt_describe_inner, pczt_sign_inner, pczt_txid_inner, pczt_validate_inner};
@@ -170,10 +173,9 @@ fn narrate_describe(summary: &PcztSummary) {
     }
     if let Some(m) = &summary.migration {
         line(&format!(
-            "  ⇒ MIGRATION recognised: amount {} ZEC, to_self={}, clean_path_a={}",
+            "  ⇒ MIGRATION recognised: amount {} ZEC from {}",
             zec(m.amount),
-            m.to_self,
-            m.is_clean_path_a
+            m.source_pool
         ));
     }
 }
@@ -368,7 +370,11 @@ fn cleared_value_commitment_trapdoor_is_refused() {
 /// approval to the exact id the untrusted page reports only after it has proved and broadcast.
 #[test]
 fn pczt_txid_is_well_formed_and_unchanged_by_signing() {
-    for name in ["honest_bridge_deposit", "sapling_change", "turnstile_migration"] {
+    for name in [
+        "honest_bridge_deposit",
+        "sapling_change",
+        "turnstile_migration",
+    ] {
         let before =
             pczt_txid_inner(load_pczt(name)).unwrap_or_else(|e| panic!("txid for {name}: {e}"));
         assert_eq!(before.len(), 64, "{name}: txid must be 32 bytes of hex");
@@ -455,6 +461,64 @@ fn sign_refuses_a_pczt_that_fails_validation() {
     verdict("signing is structurally gated on validation — it cannot sign a hidden output");
 }
 
+/// Every spend with a value carries a signature that verifies against this transaction. Without the
+/// count, a PCZT whose spends the signer skipped would pass as "signed".
+fn assert_real_spends_signed(pczt: pczt::Pczt) {
+    let mut orchard = vec![];
+    let mut ironwood = vec![];
+    let mut sapling = vec![];
+    let real = |v: &Option<orchard::value::NoteValue>| v.map(|v| v.inner()) != Some(0);
+    Verifier::new(pczt.clone())
+        .with_orchard::<Infallible, _>(|b| {
+            for (i, a) in b.actions().iter().enumerate() {
+                if real(a.spend().value()) {
+                    orchard.push((i, a.spend().spend_auth_sig().clone()));
+                }
+            }
+            Ok(())
+        })
+        .expect("orchard bundle")
+        .with_ironwood::<Infallible, _>(|b| {
+            for (i, a) in b.actions().iter().enumerate() {
+                if real(a.spend().value()) {
+                    ironwood.push((i, a.spend().spend_auth_sig().clone()));
+                }
+            }
+            Ok(())
+        })
+        .expect("ironwood bundle")
+        .with_sapling::<Infallible, _>(|b| {
+            for (i, s) in b.spends().iter().enumerate() {
+                if s.value().map(|v| v.inner()) != Some(0) {
+                    sapling.push((i, *s.spend_auth_sig()));
+                }
+            }
+            Ok(())
+        })
+        .expect("sapling bundle");
+    assert!(
+        !(orchard.is_empty() && ironwood.is_empty() && sapling.is_empty()),
+        "expected a shielded spend"
+    );
+    // Applying a signature verifies it against the spend's `rk` and the transaction's sighash.
+    let mut signer = Signer::new(pczt).expect("signer");
+    for (i, sig) in orchard {
+        signer
+            .apply_orchard_signature(i, sig.expect("Orchard spend is signed"))
+            .expect("Orchard signature verifies");
+    }
+    for (i, sig) in ironwood {
+        signer
+            .apply_ironwood_signature(i, sig.expect("Ironwood spend is signed"))
+            .expect("Ironwood signature verifies");
+    }
+    for (i, sig) in sapling {
+        signer
+            .apply_sapling_signature(i, sig.expect("Sapling spend is signed"))
+            .expect("Sapling signature verifies");
+    }
+}
+
 /// The validation gate must not break honest signing.
 #[test]
 fn sign_accepts_an_honest_pczt() {
@@ -462,13 +526,14 @@ fn sign_accepts_an_honest_pczt() {
         "sign_accepts_an_honest_pczt",
         "the signer is called on a well-formed honest PCZT",
     );
-    block_on(pczt_sign_inner(
+    let signed = block_on(pczt_sign_inner(
         Network::TestNetwork,
         load_pczt("honest_bridge_deposit"),
         our_usk(),
         our_seed_fp(),
     ))
     .expect("the validation gate must not reject an honest PCZT");
+    assert_real_spends_signed(signed);
     verdict("an honest PCZT still signs — the gate adds no false reject");
 }
 
@@ -500,13 +565,14 @@ fn sign_accepts_a_sapling_pczt() {
         "sign_accepts_a_sapling_pczt",
         "the signer is called on an honest Sapling PCZT (gate + PGK-attach path)",
     );
-    block_on(pczt_sign_inner(
+    let signed = block_on(pczt_sign_inner(
         Network::TestNetwork,
         load_pczt("sapling_change"),
         our_usk(),
         our_seed_fp(),
     ))
     .expect("the validation gate must not reject an honest Sapling PCZT");
+    assert_real_spends_signed(signed);
     verdict("an honest Sapling PCZT still signs — the gate + PGK path is intact");
 }
 
@@ -541,13 +607,14 @@ fn sapling_internal_change_note_is_spendable() {
 
     // The signer collects this spend (its stamped derivation marks it ours) and attaches the
     // internal proof-generation key — the one fixture that actually drives sign_sapling.
-    block_on(pczt_sign_inner(
+    let signed = block_on(pczt_sign_inner(
         Network::from_str("test").unwrap(),
         load_pczt("sapling_internal_spend"),
         our_usk(),
         our_seed_fp(),
     ))
     .expect("signing our own internal change note must succeed");
+    assert_real_spends_signed(signed);
     verdict("internal (change) Sapling note recognised as ours, validated, and signed");
 }
 
@@ -690,42 +757,33 @@ fn ironwood_payment_is_described_and_accepted() {
     verdict("Ironwood-to-Ironwood payment is described + verified, and NOT misclassified as a migration");
 }
 
-/// A real Orchard→Ironwood migration whose Ironwood output pays an ATTACKER, not us.
-/// `describe` must flag `to_self = false` even though the single-output form looks clean.
+/// Orchard funds paid to someone else's unified address are delivered as an Ironwood output. That is
+/// an ordinary payment: calling it a migration would warn about an honest transaction.
 #[test]
-fn migration_to_foreign_is_flagged() {
+fn orchard_to_ironwood_payment_is_not_a_migration() {
     case(
-        "migration_to_foreign_is_flagged",
-        "NU6.3 Path-A shape, but the Ironwood output pays an attacker — not a self-migration",
+        "orchard_to_ironwood_payment_is_not_a_migration",
+        "Orchard funds pay a third party, delivered in the Ironwood pool",
     );
     let ufvk = our_ufvk();
-    let pczt = load_pczt("migration_to_foreign");
-    line("fixture: migration_to_foreign.pczt (Orchard spend 100k → Ironwood 90k to ATTACKER)");
-
-    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
-        .expect("describe must succeed on a cross-pool migration PCZT");
+    let summary = pczt_describe_inner(
+        Network::TestNetwork,
+        load_pczt("orchard_to_ironwood_payment"),
+        &ufvk,
+    )
+    .expect("describe must succeed on a cross-pool payment");
     narrate_describe(&summary);
-
-    let migration = summary
-        .migration
-        .as_ref()
-        .expect("an Ironwood-output PCZT must be recognised as a migration");
-    assert_eq!(
-        migration.amount, 90_000,
-        "migrated amount = Ironwood output value"
-    );
-    assert!(
-        !migration.to_self,
-        "an Ironwood output to a foreign address must NOT be flagged as a self-migration"
-    );
-    // The Ironwood output is not ours, so the dialog shows the "does NOT migrate to your
-    // own wallet" hard warning rather than the clean-self path.
+    assert!(summary.migration.is_none());
     let out = &summary.outputs[0];
-    assert!(
-        !out.is_ours,
-        "the migration output must be attributed to a foreign address"
-    );
-    verdict("a migration to a foreign address is flagged to_self=false (hard dialog warning)");
+    assert!(!out.is_ours);
+    assert_eq!(out.recipient.as_deref(), Some(attacker_addr().as_str()));
+    pczt_validate_inner(
+        Network::TestNetwork,
+        load_pczt("orchard_to_ironwood_payment"),
+        &ufvk,
+    )
+    .expect("a cross-pool payment must validate");
+    verdict("shown as a payment to its real recipient, not as a migration");
 }
 
 /// NU6.3 Path-A **turnstile** migration — the real cross-pool shape: an Orchard
@@ -778,14 +836,6 @@ fn turnstile_migration_end_to_end() {
         m.source_pool, "orchard",
         "the value is drawn from the Orchard pool that is spent"
     );
-    assert!(
-        m.to_self,
-        "migrating to our own address is a self-migration"
-    );
-    assert!(
-        m.is_clean_path_a,
-        "one Ironwood output, no third-party outputs"
-    );
 
     // Layer B accepts the turnstile: spends ours, balances, verified, fee in band.
     let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
@@ -805,13 +855,14 @@ fn sign_accepts_a_turnstile_migration() {
         "sign_accepts_a_turnstile_migration",
         "the signer is called on a well-formed Orchard→Ironwood self-migration",
     );
-    block_on(pczt_sign_inner(
+    let signed = block_on(pczt_sign_inner(
         Network::TestNetwork,
         load_pczt("turnstile_migration"),
         our_usk(),
         our_seed_fp(),
     ))
     .expect("the validation gate must not reject a well-formed migration");
+    assert_real_spends_signed(signed);
     verdict("a clean turnstile migration signs — its Orchard spend is signed");
 }
 
@@ -823,13 +874,14 @@ fn sign_accepts_an_ironwood_pczt() {
         "sign_accepts_an_ironwood_pczt",
         "the signer is called on an honest Ironwood-pool payment",
     );
-    block_on(pczt_sign_inner(
+    let signed = block_on(pczt_sign_inner(
         Network::TestNetwork,
         load_pczt("honest_ironwood"),
         our_usk(),
         our_seed_fp(),
     ))
     .expect("the signer must sign an honest Ironwood spend");
+    assert_real_spends_signed(signed);
     verdict("an honest Ironwood payment signs — sign_ironwood exercised");
 }
 
@@ -1200,14 +1252,11 @@ fn binary_memo_is_refused() {
     verdict("a non-text memo is REFUSED, never signed as a hidden payload");
 }
 
-/// A text memo longer than the display cap must be surfaced marked as truncated, so the signer
-/// knows they are not seeing the whole thing — it is never silently cut.
+/// A long text memo must be shown to the signer in full: a service can key credit to any part of it.
+/// (Issue D.)
 #[test]
-fn long_memo_is_marked_truncated() {
-    case(
-        "long_memo_is_marked_truncated",
-        "a 300-character text memo exceeding the dialog display cap",
-    );
+fn long_memo_is_shown_in_full() {
+    case("long_memo_is_shown_in_full", "a 300-character text memo");
     let ufvk = our_ufvk();
     let pczt = load_pczt("long_memo");
     let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt, &ufvk)
@@ -1218,12 +1267,12 @@ fn long_memo_is_marked_truncated() {
         .iter()
         .find(|o| o.value == 90_000)
         .expect("the payment output");
-    let memo = paid.memo.as_deref().expect("memo present");
-    assert!(
-        memo.contains("truncated") && memo.contains("300 characters"),
-        "an over-cap memo must be marked as truncated with its full length, got: {memo:?}"
+    assert_eq!(
+        paid.memo.as_deref(),
+        Some("A".repeat(300).as_str()),
+        "the whole memo must be surfaced, with nothing cut or added"
     );
-    verdict("an over-cap memo is shown marked as truncated, never silently cut");
+    verdict("a long memo is shown in full");
 }
 
 /// A zero expiry never expires: a signed copy could be withheld and broadcast later, so refuse.
@@ -1253,6 +1302,36 @@ fn expiry_disabled_is_refused() {
         "refusal must cite the disabled expiry, got: {err:?}"
     );
     verdict("a never-expiring transaction is REJECTED (bounded-lifetime gate)");
+}
+
+/// An expiry set absurdly far in the future keeps the signed tx valid for many years, so a copy
+/// could be withheld and broadcast long after approval. The absolute ceiling must refuse it.
+#[test]
+fn far_future_expiry_is_refused() {
+    case(
+        "far_future_expiry_is_refused",
+        "a payment whose expiry height is implausibly far in the future",
+    );
+    let ufvk = our_ufvk();
+    let pczt = load_pczt("expiry_far_future");
+    line("fixture: expiry_far_future.pczt (honest payment, expiry_height = 30,000,000)");
+
+    let summary = pczt_describe_inner(Network::from_str("test").unwrap(), pczt.clone(), &ufvk)
+        .expect("describe must succeed");
+    narrate_describe(&summary);
+    assert_eq!(
+        summary.expiry_height, 30_000_000,
+        "the summary must surface the far-future expiry"
+    );
+
+    let result = pczt_validate_inner(Network::from_str("test").unwrap(), pczt, &ufvk);
+    narrate_validate(&result);
+    let err = result.expect_err("a far-future expiry height must be refused");
+    assert!(
+        format!("{err:?}").contains("expiry"),
+        "refusal must cite the implausible expiry, got: {err:?}"
+    );
+    verdict("a transaction valid for many years is REJECTED (bounded-lifetime gate)");
 }
 
 /// A nonzero lock time could delay the tx; webzjs never sets one, so refuse.
@@ -1311,4 +1390,210 @@ fn honest_send_has_bounded_lifetime() {
         "the lifetime gate must accept a normal bounded send"
     );
     verdict("a normal send (bounded expiry, no lock time) is ACCEPTED");
+}
+
+/// `OvkPolicy::Sender` encrypts an output under the OVK of the pool being SPENT. These are the
+/// payments and the sweep the wallet builds whenever value changes pool, and all must be signable.
+#[test]
+fn cross_pool_transactions_are_accepted_and_signed() {
+    let ufvk = our_ufvk();
+    for (name, pool, is_migration) in [
+        ("sapling_to_ironwood_payment", "ironwood", false),
+        ("sapling_to_ironwood_sweep", "ironwood", true),
+        ("orchard_to_sapling_payment", "sapling", false),
+    ] {
+        case(name, "value leaves one shielded pool for another");
+        let summary = pczt_describe_inner(Network::TestNetwork, load_pczt(name), &ufvk)
+            .expect("describe must succeed");
+        narrate_describe(&summary);
+        assert!(summary.outputs.iter().all(|o| o.verified && o.pool == pool));
+        assert_eq!(summary.migration.is_some(), is_migration, "{name}");
+        let signed = block_on(pczt_sign_inner(
+            Network::TestNetwork,
+            load_pczt(name),
+            our_usk(),
+            our_seed_fp(),
+        ))
+        .unwrap_or_else(|e| panic!("{name} must validate and sign: {e}"));
+        assert_real_spends_signed(signed);
+    }
+}
+
+/// Paying our own external Sapling address is a self-send: ours, but not change.
+#[test]
+fn sapling_self_send_is_ours_but_not_change() {
+    let ufvk = our_ufvk();
+    let summary = pczt_describe_inner(Network::TestNetwork, load_pczt("sapling_self_send"), &ufvk)
+        .expect("describe must succeed");
+    let out = &summary.outputs[0];
+    assert!(out.is_ours && !out.is_change);
+    pczt_validate_inner(Network::TestNetwork, load_pczt("sapling_self_send"), &ufvk)
+        .expect("a Sapling self-send must validate");
+}
+
+/// A coin paid to one of our own transparent addresses is shown with its address, never as change:
+/// the site picks the path, and the wallet may not watch it.
+#[test]
+fn own_transparent_output_is_never_change() {
+    let summary = pczt_describe_inner(
+        Network::TestNetwork,
+        load_pczt("own_transparent_output"),
+        &our_ufvk(),
+    )
+    .expect("describe must succeed");
+    let out = &summary.outputs[0];
+    assert!(out.is_ours && !out.is_change);
+    assert!(out.recipient.is_some());
+}
+
+/// A value-0 output that carries a memo is a message to its recipient, so it must be shown.
+#[test]
+fn zero_value_output_with_a_memo_is_shown() {
+    let summary = pczt_describe_inner(
+        Network::TestNetwork,
+        load_pczt("zero_value_memo"),
+        &our_ufvk(),
+    )
+    .expect("describe must succeed");
+    assert_eq!(summary.outputs.len(), 1);
+    let out = &summary.outputs[0];
+    assert_eq!(out.value, 0);
+    assert_eq!(out.memo.as_deref(), Some("Payment for invoice 42"));
+    assert_eq!(out.recipient.as_deref(), Some(attacker_addr().as_str()));
+}
+
+/// The raw recipient bytes, ciphertext and spend position of the real output/spend in a PCZT.
+struct Raw {
+    spend_recipient: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+fn raw_parts(pczt: &pczt::Pczt) -> Raw {
+    let mut spend_recipient = vec![];
+    let mut ciphertext = vec![];
+    macro_rules! walk {
+        ($b:expr) => {
+            for a in $b.actions() {
+                if a.spend().value().map(|v| v.inner()) != Some(0) {
+                    spend_recipient = a
+                        .spend()
+                        .recipient()
+                        .unwrap()
+                        .to_raw_address_bytes()
+                        .to_vec();
+                }
+                if a.output().value().map(|v| v.inner()) != Some(0) {
+                    ciphertext = a.output().encrypted_note().enc_ciphertext.0.to_vec();
+                }
+            }
+        };
+    }
+    Verifier::new(pczt.clone())
+        .with_orchard::<Infallible, _>(|b| {
+            walk!(b);
+            Ok(())
+        })
+        .unwrap()
+        .with_ironwood::<Infallible, _>(|b| {
+            walk!(b);
+            Ok(())
+        })
+        .unwrap()
+        .with_sapling::<Infallible, _>(|b| {
+            for s in b.spends() {
+                if s.value().map(|v| v.inner()) != Some(0) {
+                    spend_recipient = s.recipient().unwrap().to_bytes().to_vec();
+                }
+            }
+            for o in b.outputs() {
+                if o.value().map(|v| v.inner()) != Some(0) {
+                    ciphertext = o.enc_ciphertext().to_vec();
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    Raw {
+        spend_recipient,
+        ciphertext,
+    }
+}
+
+fn find(bytes: &[u8], needle: &[u8]) -> usize {
+    bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("bytes present in the serialized PCZT")
+}
+
+/// One single-spend fixture per shielded pool.
+const PER_POOL: [&str; 3] = ["realistic_send", "honest_ironwood", "sapling_sweep"];
+
+/// A spend whose value is declared as 0 while its value commitment holds the real amount would move
+/// that amount into the fee unseen. (Issue A.)
+#[test]
+fn a_spend_falsely_declared_as_zero_is_refused_in_every_pool() {
+    for name in PER_POOL {
+        let pczt = load_pczt(name);
+        let mut bytes = pczt.clone().serialize().expect("serialize");
+        // The spend's value follows its recipient: Some(100_000) as a varint. Declare Some(0).
+        let mut needle = raw_parts(&pczt).spend_recipient;
+        needle.extend([1, 0xA0, 0x8D, 0x06]);
+        let end = find(&bytes, &needle) + needle.len();
+        bytes.splice(end - 3..end, [0]);
+        let forged = pczt::Pczt::parse(&bytes).expect("re-parse");
+        let err = pczt_validate_inner(Network::TestNetwork, forged, &our_ufvk())
+            .expect_err("a falsely declared spend must be refused");
+        line(&format!("{name}: {err}"));
+        assert!(
+            err.to_string().contains("not under this key")
+                || err.to_string().contains("value commitment"),
+            "{name}: refused for another reason: {err}"
+        );
+    }
+}
+
+/// A corrupted ciphertext, or a missing or padded recipient address, is refused in every pool.
+#[test]
+fn tampering_is_refused_in_every_pool() {
+    let refused = |name: &str, pczt: pczt::Pczt, why: &str| {
+        let err = pczt_validate_inner(Network::TestNetwork, pczt, &our_ufvk())
+            .expect_err("a tampered PCZT must be refused");
+        assert!(err.to_string().contains(why), "{name}: {err}");
+    };
+    for name in PER_POOL {
+        let pczt = load_pczt(name);
+        pczt_validate_inner(Network::TestNetwork, pczt.clone(), &our_ufvk())
+            .expect("the untampered fixture validates");
+
+        let mut bytes = pczt.clone().serialize().expect("serialize");
+        let at = find(&bytes, &raw_parts(&pczt).ciphertext);
+        bytes[at] ^= 0xFF;
+        refused(
+            name,
+            pczt::Pczt::parse(&bytes).expect("re-parse"),
+            "ciphertext",
+        );
+
+        let no_address = Redactor::new(pczt.clone())
+            .redact_orchard_with(|mut o| o.redact_actions(|mut a| a.clear_output_user_address()))
+            .redact_ironwood_with(|mut o| o.redact_actions(|mut a| a.clear_output_user_address()))
+            .redact_sapling_with(|mut s| s.redact_outputs(|mut o| o.clear_user_address()))
+            .finish();
+        refused(name, no_address, "recipient address");
+
+        // The decoder tolerates a trailing space, but the dialog would show the padded text.
+        let mut bytes = pczt.clone().serialize().expect("serialize");
+        let at = find(&bytes, b"utest1");
+        // The address is under 128 bytes, so its length prefix is the single byte before it.
+        let len = usize::from(bytes[at - 1]);
+        assert!(len < 127 && bytes[at..at + len].is_ascii());
+        bytes.insert(at + len, b' ');
+        bytes[at - 1] += 1;
+        refused(
+            name,
+            pczt::Pczt::parse(&bytes).expect("re-parse"),
+            "recipient address",
+        );
+    }
 }

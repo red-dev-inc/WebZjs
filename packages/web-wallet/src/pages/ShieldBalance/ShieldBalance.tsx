@@ -28,6 +28,7 @@ export function ShieldBalance(): React.JSX.Element {
   const {
     handlePcztShieldTransaction,
     pcztTransferStatus,
+    lastError,
     broadcastTxid,
     rebroadcastPendingTx,
   } = usePczt();
@@ -115,7 +116,7 @@ export function ShieldBalance(): React.JSX.Element {
                 />
                 {!isMinimalShieldAmount && (
                   <div className="text-red-500 text-sm mt-2">
-                    Minimum balance required: 0.0015 ZEC (includes transaction fees). Your balance: {zatsToZec(unshieldedBalance)} ZEC
+                    Shielding needs a balance above {zatsToZec(SHIELDING_THRESHOLD_ZATS).toFixed(4)} ZEC to cover the network fee. Your balance: {zatsToZec(unshieldedBalance)} ZEC
                   </div>
                 )}
               </div>
@@ -128,6 +129,7 @@ export function ShieldBalance(): React.JSX.Element {
           pcztTransferStatus={pcztTransferStatus}
           resetForm={() => { }}
           isShieldTransaction={true}
+          errorMessage={lastError}
           broadcastTxid={broadcastTxid}
           onRebroadcast={rebroadcastPendingTx}
         />

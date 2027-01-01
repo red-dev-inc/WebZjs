@@ -1,4 +1,4 @@
-import { set, get, update, del } from 'idb-keyval';
+import { createStore, set, get, update, del } from 'idb-keyval';
 import { NETWORK } from '../config/constants';
 
 // Durable records of transactions we are about to broadcast, written to IndexedDB *before* the
@@ -43,29 +43,95 @@ interface MigrationScope {
   participants: string[];
 }
 
-async function participantKey(fp: string): Promise<string> {
+function participantKey(fp: string): string {
   return `${MIGRATION_PARTICIPANT_KEY}:${NETWORK}:${fp}`;
 }
 
-async function recordKey(canonical: string): Promise<string> {
+function recordKey(canonical: string): string {
   return `${MIGRATION_SCOPE_KEY}:${NETWORK}:${canonical}`;
 }
 
 // The canonical migration key the GIVEN fingerprint belongs to, or undefined if it is in none.
 async function canonicalFor(fp: string): Promise<string | undefined> {
-  return (await get(await participantKey(fp))) as string | undefined;
+  return (await get(participantKey(fp))) as string | undefined;
+}
+
+interface MigrationTx {
+  get<T>(key: string): Promise<T | undefined>;
+  put(key: string, value: unknown): void;
+  del(key: string): void;
+}
+
+// Same database and store as idb-keyval's default, opened here because its helpers can't read several
+// keys and write them back in one transaction.
+let migrationStore: ReturnType<typeof createStore> | undefined;
+
+// Run `body` in one readwrite transaction: IndexedDB runs these one at a time across every tab, so an
+// ownership check and the write it allows can't be split by another tab's claim. Resolves only once the
+// transaction commits; if `body` throws, nothing is written. `body` may await only the reads it is given
+// (awaiting anything else lets the transaction close early).
+async function migrationTransaction<T>(
+  body: (tx: MigrationTx) => Promise<T>,
+): Promise<T> {
+  migrationStore ??= createStore('keyval-store', 'keyval');
+  return migrationStore('readwrite', async (os) => {
+    const committed = new Promise<void>((resolve, reject) => {
+      const fail = () =>
+        reject(os.transaction.error ?? new Error('Migration record not saved'));
+      os.transaction.oncomplete = () => resolve();
+      os.transaction.onabort = fail;
+      os.transaction.onerror = fail;
+    });
+    // `body`'s own error is the one reported when it is what aborted the transaction.
+    committed.catch(() => undefined);
+    let result: T;
+    try {
+      result = await body({
+        get: <V>(key: string) =>
+          new Promise<V | undefined>((resolve, reject) => {
+            const req = os.get(key);
+            req.onsuccess = () => resolve(req.result as V | undefined);
+            req.onerror = () => reject(req.error);
+          }),
+        put: (key, value) => void os.put(value, key),
+        del: (key) => void os.delete(key),
+      });
+    } catch (e) {
+      try {
+        os.transaction.abort();
+      } catch {
+        // Already aborted or closed.
+      }
+      throw e;
+    }
+    await committed;
+    return result;
+  });
 }
 
 // Pin a migration to the active (legacy) fingerprint when the sweep is built. Each migration is its own
 // record keyed by that fingerprint, so starting one never disturbs another already in flight. Idempotent
-// on the same legacy fp (a follow-up sweep keeps the existing record and its participants).
+// on the same legacy fp (a follow-up sweep keeps the existing record and its participants). Throws if
+// the fingerprint already belongs to a different migration, or if the record can't be saved: the caller
+// has sent nothing yet and must stop.
 export async function setMigrationScopeFp(fp: string): Promise<void> {
-  if ((await canonicalFor(fp)) === fp) return; // already pinned as its own canonical
-  await set(await participantKey(fp), fp);
-  await set(await recordKey(fp), {
-    canonical: fp,
-    participants: [fp],
-  } satisfies MigrationScope);
+  const pointer = participantKey(fp);
+  const record = recordKey(fp);
+  await migrationTransaction(async (tx) => {
+    const owner = await tx.get<string>(pointer);
+    if (owner === fp) return; // already pinned as its own canonical
+    if (owner !== undefined) {
+      throw new Error(
+        'This wallet is already linked to a different migration, so a new one was not started. ' +
+          'Nothing was sent.',
+      );
+    }
+    tx.put(pointer, fp);
+    tx.put(record, {
+      canonical: fp,
+      participants: [fp],
+    } satisfies MigrationScope);
+  });
 }
 
 // Record the portable fingerprint as the migration's second participant, so marker reads/writes keep
@@ -74,31 +140,35 @@ export async function setMigrationScopeFp(fp: string): Promise<void> {
 // Returns false ONLY on an ownership conflict (the fingerprint already belongs to a DIFFERENT
 // migration), so the caller can stop before changing the active wallet rather than rebuild onto a
 // scope that would not resolve this account's markers. Attaching, already-ours, and no-migration-to-
-// attach all return true (not conflicts).
+// attach all return true (not conflicts). Throws if the claim can't be saved.
 export async function addMigrationParticipant(fp: string): Promise<boolean> {
-  const canonical = await canonicalFor(await currentWalletFp());
-  if (!canonical) return true;
-  const owner = await canonicalFor(fp);
-  if (owner === canonical) return true; // already ours
-  // Ownership check: never steal a fingerprint that already belongs to a DIFFERENT migration — that
-  // would corrupt the other record's resolution. Signal the conflict so the caller halts.
-  if (owner !== undefined) {
-    console.warn(
-      'Migration: refusing to attach a participant already owned by another migration',
-    );
-    return false;
-  }
-  await set(await participantKey(fp), canonical);
-  const rec = (await get(await recordKey(canonical))) as
-    | MigrationScope
-    | undefined;
-  if (rec && !rec.participants.includes(fp)) {
-    await set(await recordKey(canonical), {
-      ...rec,
-      participants: [...rec.participants, fp],
-    } satisfies MigrationScope);
-  }
-  return true;
+  const pointer = participantKey(fp);
+  const activePointer = participantKey(await currentWalletFp());
+  return migrationTransaction(async (tx) => {
+    const canonical = await tx.get<string>(activePointer);
+    if (!canonical) return true;
+    const owner = await tx.get<string>(pointer);
+    // Never steal a fingerprint that already belongs to a DIFFERENT migration: that would corrupt the
+    // other record's resolution. Signal the conflict so the caller halts.
+    if (owner !== undefined && owner !== canonical) {
+      console.warn(
+        'Migration: refusing to attach a participant already owned by another migration',
+      );
+      return false;
+    }
+    if (owner === undefined) tx.put(pointer, canonical);
+    // Also checked when the pointer is already ours: older builds wrote the two separately, so a crash
+    // could leave a pointer the record doesn't list and cleanup would never find.
+    const record = recordKey(canonical);
+    const rec = await tx.get<MigrationScope>(record);
+    if (rec && !rec.participants.includes(fp)) {
+      tx.put(record, {
+        ...rec,
+        participants: [...rec.participants, fp],
+      } satisfies MigrationScope);
+    }
+    return true;
+  });
 }
 
 // The canonical marker scope for the ACTIVE wallet: the legacy fp of the migration it participates in,
@@ -110,21 +180,23 @@ export async function getMigrationScopeFp(): Promise<string> {
 
 // Clear ONLY the migration the active wallet owns (resolved through its own pointer): every participant
 // pointer and the record. Another wallet's migration is never touched (ownership-checked cleanup).
+// Best effort: if it fails, the leftover pointers still resolve to this same migration.
 export async function delMigrationScopeFp(): Promise<void> {
-  const canonical = await canonicalFor(await currentWalletFp());
-  if (!canonical) return;
-  const rec = (await get(await recordKey(canonical))) as
-    | MigrationScope
-    | undefined;
-  const participants = rec?.participants ?? [canonical];
-  for (const p of participants) {
-    // Ownership check: only delete a participant pointer that STILL points at this migration. A pointer
-    // since reassigned to (or reclaimed by) another record must not be clobbered by this cleanup.
-    if ((await canonicalFor(p)) === canonical) {
-      await del(await participantKey(p)).catch(() => undefined);
+  const activePointer = participantKey(await currentWalletFp());
+  await migrationTransaction(async (tx) => {
+    const canonical = await tx.get<string>(activePointer);
+    if (!canonical) return;
+    const record = recordKey(canonical);
+    const rec = await tx.get<MigrationScope>(record);
+    for (const p of rec?.participants ?? [canonical]) {
+      // Only delete a pointer that STILL points at this migration, never one another record now owns.
+      const pointer = participantKey(p);
+      if ((await tx.get<string>(pointer)) === canonical) tx.del(pointer);
     }
-  }
-  await del(await recordKey(canonical)).catch(() => undefined);
+    tx.del(record);
+  }).catch((e) =>
+    console.warn('Could not clear the finished migration record', e),
+  );
 }
 
 // Migration markers are scoped to the resolved migration identifier + network (see above), so they stay
@@ -224,11 +296,9 @@ export async function delPostSwitchBirthday(): Promise<void> {
 // the rebuild succeeds (alongside the height).
 const POST_SWITCH_BIRTHDAY_UNCERTAIN_KEY = 'postSwitchBirthdayUncertain';
 
-// In-memory fallback for the window where the durable uncertainty write itself FAILS. If both the height
-// write and this flag's write fail, nothing is persisted; were storage to recover, a later retry could
-// store a (larger) height and read a clean absent flag — selecting a start AFTER an earlier mined sweep.
-// Latching it in memory keeps the rebuild conservative for the rest of this session regardless. (A full
-// page reload still clears it; the durable flag and the Snap-held sweep txid cover recovery across that.)
+// In-memory fallback for when the durable uncertainty write itself FAILS: keeps any rebuild in this
+// session conservative. A reload clears it, so it is not enough to send a sweep on (see
+// recordSwitchHeight).
 let sessionBirthdayUncertain = false;
 
 // Returns whether the uncertainty flag was durably stored. On a failed write it is NOT silently
@@ -242,6 +312,25 @@ export async function markPostSwitchBirthdayUncertain(): Promise<boolean> {
     sessionBirthdayUncertain = true;
     return false;
   }
+}
+
+// Before a sweep or an empty switch: durably save where the portable wallet's scan must start, or that
+// it is unknown (which forces a conservative scan). Throws if neither can be saved. Going ahead anyway
+// would leave no trace of this attempt after a reload, so a later attempt's larger height could hide the
+// funds this one moved.
+export async function recordSwitchHeight(
+  latestBlock: () => Promise<unknown>,
+): Promise<void> {
+  const height = await latestBlock().then(Number, (e) => {
+    console.warn('Migration: could not read the current block height', e);
+    return NaN;
+  });
+  if (await setPostSwitchBirthday(height)) return;
+  if (await markPostSwitchBirthdayUncertain()) return;
+  throw new Error(
+    'Your browser could not save the migration record, so nothing was sent. Free up storage space or ' +
+      'allow site data for this page, then try again.',
+  );
 }
 
 export async function isPostSwitchBirthdayUncertain(): Promise<boolean> {
@@ -288,9 +377,11 @@ export async function getUncertainRecoveryFlag(): Promise<boolean> {
   return !!(await get(await uncertainRecoveryName()).catch(() => undefined));
 }
 
-// Which operation produced a reservation, so reconcile can treat a migration sweep specially
-// (restore its marker after rebroadcast) rather than as an anonymous payment.
-export type PendingOp = 'send' | 'shield' | 'sweep';
+// Which operation produced a reservation. A 'send' pays someone else, so its record is kept until the
+// transaction is mined or expired. The others move the user's own funds and are dropped once stored:
+// 'shield', 'recovery' (legacy account → portable, after the switch) and 'sweep' (the migration sweep,
+// whose marker reconcile must also restore).
+export type PendingOp = 'send' | 'shield' | 'recovery' | 'sweep';
 
 export interface PendingBroadcast {
   id: string;
@@ -302,6 +393,8 @@ export interface PendingBroadcast {
   createdAt: number;
   // Absent on older records → treated as an ordinary send.
   opType?: PendingOp;
+  // Set once the wallet has stored the transaction. Absent → the submit may have been interrupted.
+  txid?: string;
 }
 
 type BroadcastMap = Record<string, PendingBroadcast>;
@@ -350,6 +443,17 @@ export async function persistPendingBroadcast(
     [id]: record,
   }));
   return id;
+}
+
+// Note the txid the wallet stored this reservation under, so any tab can look up its outcome. A no-op
+// if the reservation is gone.
+export async function recordPendingBroadcastTxid(
+  id: string,
+  txid: string,
+): Promise<void> {
+  await update<BroadcastMap>(PENDING_BROADCASTS_KEY, (old) =>
+    old?.[id] ? { ...old, [id]: { ...old[id], txid } } : (old ?? {}),
+  );
 }
 
 // Operation-specific cleanup: remove exactly this reservation, leaving any concurrent one intact.

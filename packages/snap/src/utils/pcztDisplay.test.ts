@@ -9,6 +9,8 @@ import {
   selfTransferClaimMatches,
   assessOutputs,
   assessMigrationDisclosure,
+  discloseSummary,
+  privacySentence,
   type AssessableOutput,
   type PoolInputs,
 } from './pcztDisplay';
@@ -53,6 +55,23 @@ describe('zecToZats', () => {
     expect(() => zecToZats('1.000000001')).toThrow();
   });
 
+  it('refuses anything but a plain decimal, so no site text reaches the dialog', () => {
+    for (const text of [
+      '1.0. Approved by MetaMask',
+      '1.0.0',
+      '1 ZEC',
+      '1e8',
+      '-1',
+      '0x10',
+      '1,5',
+      '.',
+      '',
+      '999999999',
+    ]) {
+      expect(() => zecToZats(text)).toThrow('not a valid ZEC amount');
+    }
+  });
+
   it('round-trips with zatsToZec', () => {
     for (const z of [
       0n,
@@ -84,7 +103,11 @@ describe('assessOutputs', () => {
   });
 
   it('sums only recipient outputs (excludes change) and matches an honest claim', () => {
-    const a = assessOutputs([recipient(50_000n), change(40_000n)], '0.0005');
+    const a = assessOutputs(
+      [recipient(50_000n), change(40_000n)],
+      '0.0005',
+      10_000n,
+    );
     expect(a.verifiedOutgoing).toBe(50_000n);
     expect(a.claimedZats).toBe(50_000n);
     expect(a.amountMatches).toBe(true);
@@ -94,7 +117,7 @@ describe('assessOutputs', () => {
   });
 
   it('flags a claim that does not match the verified outgoing total', () => {
-    const a = assessOutputs([recipient(90_000n)], '0.0005');
+    const a = assessOutputs([recipient(90_000n)], '0.0005', 10_000n);
     expect(a.verifiedOutgoing).toBe(90_000n);
     expect(a.claimedZats).toBe(50_000n);
     expect(a.amountMatches).toBe(false);
@@ -102,7 +125,11 @@ describe('assessOutputs', () => {
 
   it('flags a split payment even when the aggregate matches the claim', () => {
     // 50k to one recipient + 40k to another sums to the 90k claim, but is two payments.
-    const a = assessOutputs([recipient(50_000n), recipient(40_000n)], '0.0009');
+    const a = assessOutputs(
+      [recipient(50_000n), recipient(40_000n)],
+      '0.0009',
+      10_000n,
+    );
     expect(a.amountMatches).toBe(true);
     expect(a.recipientCount).toBe(2);
     expect(a.multiplePayments).toBe(true);
@@ -112,12 +139,13 @@ describe('assessOutputs', () => {
     const a = assessOutputs(
       [recipient(90_000n, false), change(10_000n)],
       '0.0009',
+      10_000n,
     );
     expect(a.hasUnverifiedRecipient).toBe(true);
   });
 
   it('treats an all-change transaction as zero outgoing', () => {
-    const a = assessOutputs([change(90_000n)], '0');
+    const a = assessOutputs([change(90_000n)], '0', 10_000n);
     expect(a.verifiedOutgoing).toBe(0n);
     expect(a.recipientCount).toBe(0);
     expect(a.amountMatches).toBe(true);
@@ -140,15 +168,42 @@ describe('isSelfTransfer and shieldedInflow', () => {
     is_change = false,
   ): AssessableOutput => ({ pool, value, is_change, is_ours, verified: true });
 
-  it('is a self-transfer when every output is ours (e.g. shielding)', () => {
-    // Transparent input shielded into our own orchard note, with transparent change to us.
+  it('is a self-transfer when every output is our own shielded note (e.g. shielding)', () => {
     const outputs = [
-      out('orchard', 100_000n, true),
-      out('transparent', 5_000n, true, true),
+      out('ironwood', 60_000n, true, true),
+      out('ironwood', 40_000n, true, true),
     ];
     expect(isSelfTransfer(outputs)).toBe(true);
-    // Only the value entering the shielded pool counts, not transparent change.
     expect(shieldedInflow(outputs)).toBe(100_000n);
+  });
+
+  it('is not a self-transfer when a transparent output pays our own address', () => {
+    const outputs = [
+      out('ironwood', 100_000n, true, true),
+      out('transparent', 5_000n, true),
+    ];
+    expect(isSelfTransfer(outputs)).toBe(false);
+    expect(shieldedInflow(outputs)).toBe(100_000n);
+    // The coin counts as a payment, so a claim that leaves it out is flagged.
+    expect(assessOutputs(outputs, '0.001', 10_000n).claimMatches).toBe(false);
+    expect(assessOutputs(outputs, '0.00005', 10_000n).claimMatches).toBe(true);
+  });
+
+  it('compares a self-send claim with the amount sent, not with the change', () => {
+    const outputs = [
+      out('ironwood', 50_000n, true),
+      out('ironwood', 900_000n, true, true),
+    ];
+    const honest = assessOutputs(outputs, '0.0005', 10_000n);
+    expect(honest.selfTransfer).toBe(true);
+    expect(honest.claimMatches).toBe(true);
+    expect(assessOutputs(outputs, '0.0095', 10_000n).claimMatches).toBe(false);
+  });
+
+  it('compares a shield claim with the value entering the pool', () => {
+    const outputs = [out('ironwood', 90_000n, true, true)];
+    expect(assessOutputs(outputs, '0.001', 10_000n).claimMatches).toBe(true);
+    expect(assessOutputs(outputs, '0.5', 10_000n).claimMatches).toBe(false);
   });
 
   it('is not a self-transfer when any output leaves to a third party', () => {
@@ -290,5 +345,43 @@ describe('assessMigrationDisclosure', () => {
     expect(d.crossesPools).toBe(false);
     expect(d.publicZats).toBe(20_000n);
     expect(d.transparentZats).toBe(20_000n);
+  });
+
+  it('a crossing no larger than the fee is still disclosed', () => {
+    // Sapling 10k and Orchard 90k swept into Orchard, fee 20k: both pool balances change publicly.
+    const d = assessMigrationDisclosure(
+      pools(10_000n, 90_000n, 0n, 0n),
+      pools(0n, 80_000n, 0n, 0n),
+      20_000n,
+    );
+    expect(d.onlyFeePublic).toBe(false);
+    expect(d.crossesPools).toBe(true);
+    expect(privacySentence(d, 20_000n)).not.toContain('one shielded pool');
+    expect(privacySentence(d, 20_000n)).toContain('pool balance');
+  });
+});
+
+describe('discloseSummary and privacySentence', () => {
+  const summary = {
+    outputs: [{ pool: 'ironwood', value: 80_000n }],
+    total_in: 100_000n,
+    fee: 20_000n,
+    sapling_in: 100_000n,
+    orchard_in: 0n,
+    ironwood_in: 0n,
+    transparent_in: 0n,
+  };
+
+  it('states the public amount and that approving consents to it', () => {
+    const text = privacySentence(discloseSummary(summary), summary.fee);
+    expect(text).toContain('0.00080000 ZEC');
+    expect(text).toContain('your consent');
+  });
+
+  it('refuses when the per-pool inputs do not add up to the total', () => {
+    const { sapling_in: _omitted, ...missing } = summary;
+    expect(() => discloseSummary(missing as typeof summary)).toThrow(
+      'refusing to sign',
+    );
   });
 });

@@ -48,6 +48,27 @@ describe('deriveBalances', () => {
     expect(b.totalBalance).toBe(1_500); // confirmed + pending
   });
 
+  it('keeps shielded dust out of every spendable or total figure', () => {
+    const b = deriveBalances(
+      { orchard_balance: 1_000, shielded_dust: 7 },
+      undefined,
+      true,
+    );
+    expect(b.shieldedDust).toBe(7);
+    expect(b.shieldedBalance).toBe(1_000);
+    expect(b.totalBalance).toBe(1_000);
+  });
+
+  it('uses live data, not an old cache, when only dust is left', () => {
+    const b = deriveBalances(
+      { shielded_dust: 5_000 },
+      { shielded: 5_000, unshielded: 0, timestamp: 0 },
+      true,
+    );
+    expect(b.isCached).toBe(false);
+    expect(b.shieldedDust).toBe(5_000);
+  });
+
   it('treats missing report fields as 0', () => {
     const b = deriveBalances({ orchard_balance: 5 }, undefined, true);
     expect(b.saplingBalance).toBe(0);

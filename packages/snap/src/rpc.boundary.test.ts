@@ -9,6 +9,11 @@ type SnapError = { message?: string; code?: number };
 /** Minimal shape of a confirmation dialog interface: approve or reject it. */
 type ConfirmationUi = { ok: () => Promise<void>; cancel: () => Promise<void> };
 
+/** The v1 (legacy) seed fingerprint the simulated snaps-jest environment derives from its default
+ * recovery phrase. Deterministic, so it can probe migrationRole after a switch. */
+const LEGACY_FINGERPRINT =
+  '689e3b40c79607488dbf811c0ba901dd3e976ca0917a939f919c58ed62f7829b';
+
 /** Extract the error from a snaps-jest response, or undefined if it succeeded. */
 function errorOf(response: unknown): SnapError | undefined {
   const inner = (response as { response?: Record<string, unknown> }).response;
@@ -39,6 +44,14 @@ describe('Snap RPC boundary handling', () => {
     const err = errorOf(response);
     expect(err).toBeDefined();
     expect(err?.message).toMatch(/method not found/i);
+  });
+
+  it('no longer offers setBirthdayBlock, which saved a site-supplied scan height', async () => {
+    const response = await snap.request({
+      method: 'setBirthdayBlock',
+      params: { latestBlock: 19_000_000 },
+    });
+    expect(errorOf(response)?.message).toMatch(/method not found/i);
   });
 
   it('rejects signPczt when required params are missing', async () => {
@@ -300,6 +313,33 @@ describe('Snap RPC boundary handling', () => {
     expect(resultOf(response)).toBe(false);
   });
 
+  it('names the dust left behind, and cancelling leaves the wallet on v1', async () => {
+    const pending = snap.request({
+      method: 'commitEmptySwitch',
+      params: { residualZats: 19_999 },
+    });
+    const ui = (await pending.getInterface()) as unknown as ConfirmationUi;
+    expect(JSON.stringify(ui)).toContain('0.00019999');
+    await ui.cancel();
+    expect(resultOf(await pending)).toBe(false);
+    const role = await snap.request({
+      method: 'migrationRole',
+      params: { fingerprint: 'ef'.repeat(16) },
+    });
+    expect(resultOf(role)).toBe('none');
+  });
+
+  it.each([-1, 1.5, '5', 2_100_000_000_000_001])(
+    'rejects a malformed residual amount (%s)',
+    async (residualZats) => {
+      const response = await snap.request({
+        method: 'commitEmptySwitch',
+        params: { residualZats },
+      });
+      expect(errorOf(response)).toBeDefined();
+    },
+  );
+
   it('switches an empty account straight to v2 when approved (no sweep)', async () => {
     const pending = snap.request({ method: 'commitEmptySwitch' });
     const ui = (await pending.getInterface()) as unknown as ConfirmationUi;
@@ -321,5 +361,47 @@ describe('Snap RPC boundary handling', () => {
     const err = errorOf(response);
     expect(err).toBeDefined();
     expect(err?.message).toMatch(/already uses the portable account/i);
+  });
+
+  it('redacts the legacy fingerprint from the getSnapStete read after switching', async () => {
+    // The empty switch above stored migratedFromFingerprint in state. The read must not disclose
+    // that per-seed legacy identifier to the origin without the dedicated consent dialog, even
+    // though storage still holds it (so recovery can use it behind consent).
+    const response = await snap.request({ method: 'getSnapStete' });
+    expect(errorOf(response)).toBeUndefined();
+    const result = resultOf(response) as Record<string, unknown> | null;
+    expect(result).not.toBeNull();
+    expect(result).toHaveProperty('derivationVersion', 2);
+    expect(result).not.toHaveProperty('migratedFromFingerprint');
+    // ...and storage still holds it: the legacy fingerprint classifies as this account's legacy
+    // origin via the gated migrationRole op, proving the redacted read did not drop it.
+    const role = await snap.request({
+      method: 'migrationRole',
+      params: { fingerprint: LEGACY_FINGERPRINT },
+    });
+    expect(resultOf(role)).toBe('legacy');
+  });
+
+  it('preserves the stored legacy fingerprint across a post-switch state write', async () => {
+    // A client echoing the general state back after the switch must not be able to clear or change
+    // the stored migratedFromFingerprint: setSnapStete discards the migration fields and keeps the
+    // stored ones. The legacy fingerprint must still classify as 'legacy' afterwards.
+    const pending = snap.request({
+      method: 'setSnapStete',
+      params: {
+        webWalletSyncStartBlock: '2100000',
+        lastKnownBalance: null,
+        hasPendingTx: null,
+        migratedFromFingerprint: null,
+      },
+    });
+    const ui = (await pending.getInterface()) as unknown as ConfirmationUi;
+    await ui.ok();
+    expect(errorOf(await pending)).toBeUndefined();
+    const role = await snap.request({
+      method: 'migrationRole',
+      params: { fingerprint: LEGACY_FINGERPRINT },
+    });
+    expect(resultOf(role)).toBe('legacy');
   });
 });

@@ -25,6 +25,10 @@ ignore = [
     "RUSTSEC-2026-0104", # rustls-webpki: panic parsing a CRL
     "RUSTSEC-2026-0382", # rustls-webpki: distrusted intermediates accepted
     "RUSTSEC-2026-0381", # webpki-roots: distrusted emSign intermediates
+    # libsqlite3-sys via the optional native zcash_client_sqlite backend (rusqlite). The shipped
+    # wasm artifacts use zcash_client_memory, not SQLite, so libsqlite3-sys is not in the production
+    # build at all; the attack also needs a local victim to open a crafted db/-wal file pair.
+    "RUSTSEC-2026-0459", # libsqlite3-sys: SQLite <3.54.0 returns uninitialized page-cache memory
     # serde_json is a dev-dependency only; absent from the production artifact.
     "RUSTSEC-2026-0649", # serde_json: RawValue from a map skips validation
     "RUSTSEC-2026-0650", # serde_json: parsing Value can overflow the stack

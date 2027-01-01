@@ -36,6 +36,7 @@ pczt = { workspace = true, default-features = false, features = [
     "tx-extractor",
 ] }
 orchard = { version = "0.16", default-features = false }
+zcash_note_encryption = { version = "0.5", default-features = false, features = ["alloc"] }
 zeroize = "1"
 wasm-bindgen-futures = "0.4.43"
 serde.workspace = true
@@ -77,6 +78,8 @@ rand = "0.8"
 # Transparent fixture construction (tests/gen_fixtures.rs) derives a P2PKH pubkey
 # and spends it; `secp256k1` is already in the graph via `zcash_transparent`.
 secp256k1 = "0.33"
+# `select_ovk` takes the spent pools as a `NonEmpty` (tests/gen_fixtures.rs).
+nonempty = "0.11"
 
 [lints]
 workspace = true

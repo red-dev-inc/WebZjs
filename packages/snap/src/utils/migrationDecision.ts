@@ -1,33 +1,5 @@
 // Pure, wasm-free migration decision logic for the signing dialogs:
-// destination enforcement and consent classification. Unit-testable in isolation.
-
-/** The migration fields the signPczt dialog classifies. Mirrors `MigrationSummary`. */
-export type MigrationFacts = {
-  to_self: boolean;
-  is_clean_path_a: boolean;
-};
-
-export type MigrationClass =
-  | 'none' // not a migration
-  | 'clean-self' // migrates only to the user's own wallet
-  | 'not-self' // Ironwood funds leave to someone else — hard warning
-  | 'self-with-extras'; // self-migration plus additional payments
-
-/** Classify a PCZT's migration summary for the signPczt consent dialog. */
-export function classifyMigration(
-  migration: MigrationFacts | null | undefined,
-): MigrationClass {
-  if (!migration) {
-    return 'none';
-  }
-  if (migration.to_self && migration.is_clean_path_a) {
-    return 'clean-self';
-  }
-  if (!migration.to_self) {
-    return 'not-self';
-  }
-  return 'self-with-extras';
-}
+// destination enforcement. Unit-testable in isolation.
 
 /** An output as seen under the signing (active) key. */
 export type ActiveSweepOutput = {

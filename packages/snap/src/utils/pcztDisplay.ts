@@ -3,13 +3,17 @@
 
 export const ZATS_PER_ZEC = 100_000_000n;
 
-/** Parse a ZEC decimal string into zatoshis, without floating-point error. */
+/**
+ * Parse a ZEC decimal string into zatoshis, without floating-point error. The amount is the site's
+ * claim, so anything but a plain decimal is refused: text after a second dot, for example, must not
+ * be ignored here and then shown in the dialog. More than 8 decimal places is refused rather than
+ * truncated, since a truncated claim could match the verified amount and hide a mismatch.
+ */
 export function zecToZats(zec: string): bigint {
-  const [whole, fracRaw = ''] = zec.trim().split('.');
-  // ZEC has 8 decimal places; reject extra precision rather than truncating it
-  // (a truncated claim could match the verified amount and hide a mismatch).
-  if (fracRaw.length > 8) {
-    throw new Error(`amount has more than 8 decimal places: ${zec}`);
+  const match = /^(\d{0,8})(?:\.(\d{0,8}))?$/.exec(zec.trim());
+  const [, whole = '', fracRaw = ''] = match ?? [];
+  if (whole + fracRaw === '') {
+    throw new Error('The requested amount is not a valid ZEC amount.');
   }
   const frac = (fracRaw + '00000000').slice(0, 8);
   return BigInt(whole || '0') * ZATS_PER_ZEC + BigInt(frac || '0');
@@ -37,12 +41,16 @@ export type AssessableOutput = {
 };
 
 /**
- * True iff every output pays one of the user's own addresses — a self-transfer
- * (e.g. shielding), where nothing leaves the wallet, so the external-payment
- * amount comparison does not apply and must not raise a mismatch warning.
+ * True iff every output stays in the user's own shielded balance — a self-transfer
+ * (e.g. shielding), where nothing leaves the wallet. A transparent output never counts, even to one
+ * of the user's own addresses: the site picks the address, the wallet may not watch it, and it is
+ * public. It is treated as a payment instead.
  */
 export function isSelfTransfer(outputs: readonly AssessableOutput[]): boolean {
-  return outputs.length > 0 && outputs.every((o) => o.is_ours);
+  return (
+    outputs.length > 0 &&
+    outputs.every((o) => o.is_ours && o.pool !== 'transparent')
+  );
 }
 
 /** Value entering the user's shielded pool: our own non-transparent outputs. */
@@ -82,7 +90,7 @@ export type MigrationDisclosure = {
   publicZats: bigint;
   /** Shielded value lands in a pool it did not start in (a turnstile crossing reveals the amount). */
   crossesPools: boolean;
-  /** Whole sweep stays within shielded pools with no transparent funds, so only the fee leaks. */
+  /** Everything stays within one shielded pool, so only the fee leaks. */
   onlyFeePublic: boolean;
 };
 
@@ -126,9 +134,13 @@ export function assessMigrationDisclosure(
 
   const transparentZats = poolInputs.transparent;
   const publicZats = transparentZats + shieldedCrossing;
-  const crossesPools = shieldedCrossing > 0n;
-  const hasShieldedValue = SHIELDED_POOLS.some((p) => poolInputs[p] > 0n);
-  const onlyFeePublic = publicZats === 0n && hasShieldedValue;
+  // Only the fee leaks when a single shielded pool's balance changes. If two do, both changes are
+  // public, even when together they are no larger than the fee.
+  const onlyFeePublic =
+    netChanges.length === 1 &&
+    netChanges[0]?.pool !== 'transparent' &&
+    netChanges[0]?.net === feeZats;
+  const crossesPools = shieldedOutflow > 0n && !onlyFeePublic;
 
   return {
     sources,
@@ -140,6 +152,78 @@ export function assessMigrationDisclosure(
   };
 }
 
+/** The summary fields the disclosure is computed from. Mirrors `PcztSummary`. */
+export type DisclosableSummary = {
+  outputs: readonly { pool: string; value: number | bigint }[];
+  total_in: number | bigint;
+  fee: number | bigint;
+  sapling_in: number | bigint;
+  orchard_in: number | bigint;
+  ironwood_in: number | bigint;
+  transparent_in: number | bigint;
+};
+
+/**
+ * Assess what a described PCZT reveals on-chain. Throws if the per-pool inputs do not add up to the
+ * total, so a missing figure can never be shown to the user as zero.
+ */
+export function discloseSummary(
+  summary: DisclosableSummary,
+): MigrationDisclosure {
+  const inputs: PoolInputs = {
+    sapling: BigInt(summary.sapling_in ?? 0),
+    orchard: BigInt(summary.orchard_in ?? 0),
+    ironwood: BigInt(summary.ironwood_in ?? 0),
+    transparent: BigInt(summary.transparent_in ?? 0),
+  };
+  const outputs: PoolInputs = {
+    sapling: 0n,
+    orchard: 0n,
+    ironwood: 0n,
+    transparent: 0n,
+  };
+  for (const o of summary.outputs) {
+    if (!(o.pool in outputs)) {
+      throw new Error(`Unknown pool in the transaction: ${o.pool}`);
+    }
+    outputs[o.pool as keyof PoolInputs] += BigInt(o.value);
+  }
+  const totalIn = ALL_POOLS.reduce((acc, p) => acc + inputs[p], 0n);
+  if (totalIn !== BigInt(summary.total_in)) {
+    throw new Error(
+      'The transaction inputs could not be broken down by pool; refusing to sign.',
+    );
+  }
+  return assessMigrationDisclosure(inputs, outputs, BigInt(summary.fee));
+}
+
+/** Plain-language statement of what a transaction reveals on-chain, for the signing dialogs. */
+export function privacySentence(
+  disclosure: MigrationDisclosure,
+  feeZats: number | bigint,
+): string {
+  if (disclosure.onlyFeePublic) {
+    return `this stays within one shielded pool, so only the network fee (${zatsToZec(feeZats)} ZEC) is revealed on-chain — the amount moved stays shielded.`;
+  }
+  const parts = [
+    disclosure.publicZats > 0n
+      ? `about ${zatsToZec(disclosure.publicZats)} ZEC of this transaction is visible on the public blockchain (beyond the ${zatsToZec(feeZats)} ZEC fee).`
+      : 'the change in each pool balance listed here is visible on the public blockchain.',
+  ];
+  if (disclosure.transparentZats > 0n) {
+    parts.push(
+      `The transparent funds being spent (${zatsToZec(disclosure.transparentZats)} ZEC) are already public.`,
+    );
+  }
+  if (disclosure.crossesPools) {
+    parts.push(
+      'Moving shielded funds between pools reveals the amount crossing on-chain.',
+    );
+  }
+  parts.push('Approving is your consent to make this public.');
+  return parts.join(' ');
+}
+
 /** Facts the signing dialog derives from the verified outputs and the site's claim. */
 export type OutputAssessment = {
   /** Sum of non-change (recipient) outputs — what actually leaves the wallet. */
@@ -148,6 +232,14 @@ export type OutputAssessment = {
   claimedZats: bigint;
   /** Whether the claim matches the verified outgoing total exactly. */
   amountMatches: boolean;
+  /** Every output stays in the user's own shielded balance. */
+  selfTransfer: boolean;
+  /**
+   * Whether the claim is consistent with what the transaction does: for a payment, or a transfer to
+   * one of the user's own addresses, the sum of the non-change outputs; for a shield, whose outputs
+   * are all change, the value entering the shielded pool (see `selfTransferClaimMatches`).
+   */
+  claimMatches: boolean;
   /** Number of recipient (non-change) outputs. */
   recipientCount: number;
   /** More than one recipient output — a split payment the single total can mask. */
@@ -179,6 +271,7 @@ export function selfTransferClaimMatches(
 export function assessOutputs(
   outputs: readonly AssessableOutput[],
   claimedAmountZec: string,
+  feeZats: bigint,
 ): OutputAssessment {
   const recipientOutputs = outputs.filter((o) => !o.is_change);
   const verifiedOutgoing = recipientOutputs.reduce(
@@ -186,10 +279,21 @@ export function assessOutputs(
     0n,
   );
   const claimedZats = zecToZats(claimedAmountZec);
+  const amountMatches = claimedZats === verifiedOutgoing;
+  const selfTransfer = isSelfTransfer(outputs);
   return {
     verifiedOutgoing,
     claimedZats,
-    amountMatches: claimedZats === verifiedOutgoing,
+    amountMatches,
+    selfTransfer,
+    claimMatches:
+      selfTransfer && recipientOutputs.length === 0
+        ? selfTransferClaimMatches(
+            shieldedInflow(outputs),
+            claimedZats,
+            feeZats,
+          )
+        : amountMatches,
     recipientCount: recipientOutputs.length,
     multiplePayments: recipientOutputs.length > 1,
     hasUnverifiedRecipient: recipientOutputs.some((o) => !o.verified),

@@ -7,6 +7,9 @@ import {
 } from './migrationPreflight';
 import { SHIELDING_THRESHOLD_ZATS } from '../config/constants';
 
+// Smallest transparent-only balance that can pay for both the shield and the sweep.
+const MOVABLE_TRANSPARENT = 25_001;
+
 // A clean state that would pass every guard; tests flip one field at a time.
 const ready: MigrationPreflightFacts = {
   balanceLoading: false,
@@ -87,7 +90,7 @@ describe('evaluateMigrationPreflight', () => {
     const r = evaluateMigrationPreflight({
       ...ready,
       shieldedBalance: 0,
-      unshieldedBalance: SHIELDING_THRESHOLD_ZATS + 1,
+      unshieldedBalance: MOVABLE_TRANSPARENT,
     });
     expect(r.allowed).toBe(true);
     expect(r.emptySwitch).toBe(false);
@@ -101,15 +104,90 @@ describe('evaluateMigrationPreflight', () => {
     expect(r.error).toMatch(/no shielded balance/i);
   });
 
-  it('blocks a tiny residual with no shielded balance (no empty-switch)', () => {
+  // LA Suggestion 10: an amount that can't pay to be moved must not block the switch.
+  it.each([1, 9_999, 15_000, SHIELDING_THRESHOLD_ZATS, 20_001, 25_000])(
+    'switches without a sweep and names the amount for %i transparent zats alone',
+    (zats) => {
+      const r = evaluateMigrationPreflight({
+        ...ready,
+        unshieldedBalance: zats,
+        shieldedBalance: 0,
+      });
+      expect(r).toMatchObject({
+        allowed: true,
+        emptySwitch: true,
+        shieldFirst: false,
+        residualZats: zats,
+      });
+      expect(r.warning).toContain((zats / 1e8).toFixed(8));
+    },
+  );
+
+  it('shields just above the threshold when shielded funds can pay for the sweep', () => {
+    const at = (unshieldedBalance: number) =>
+      evaluateMigrationPreflight({ ...ready, unshieldedBalance }).shieldFirst;
+    expect(at(SHIELDING_THRESHOLD_ZATS)).toBe(false);
+    expect(at(SHIELDING_THRESHOLD_ZATS + 1)).toBe(true);
+  });
+
+  it('counts shielded dust in the amount left behind, up to the sweep fee', () => {
+    const dust = { ...ready, unshieldedBalance: 300 };
+    expect(
+      evaluateMigrationPreflight({ ...dust, shieldedBalance: 10_000 }),
+    ).toMatchObject({ emptySwitch: true, residualZats: 10_300 });
+    expect(
+      evaluateMigrationPreflight({ ...dust, shieldedBalance: 10_001 }),
+    ).toMatchObject({ emptySwitch: false, residualZats: 300 });
+  });
+
+  it('sweeps past unspendable shielded dust and names it, alone or with transparent dust', () => {
+    expect(
+      evaluateMigrationPreflight({ ...ready, shieldedDust: 5_000 }),
+    ).toMatchObject({ allowed: true, emptySwitch: false, residualZats: 5_000 });
     const r = evaluateMigrationPreflight({
       ...ready,
-      unshieldedBalance: 1,
-      shieldedBalance: 0,
+      shieldedDust: 5_000,
+      unshieldedBalance: 300,
     });
-    expect(r.allowed).toBe(false);
-    expect(r.emptySwitch).toBe(false);
-    expect(r.error).toMatch(/no shielded balance/i);
+    expect(r.residualZats).toBe(5_300);
+    expect(r.warning).toContain('0.00005300');
+  });
+
+  it('switches without a sweep when shielded dust is all there is', () => {
+    expect(
+      evaluateMigrationPreflight({
+        ...ready,
+        shieldedBalance: 0,
+        shieldedDust: 9_000,
+      }),
+    ).toMatchObject({ emptySwitch: true, residualZats: 9_000 });
+  });
+
+  it('leaves behind a larger balance the wallet found too small for its inputs', () => {
+    const many = { ...ready, unshieldedBalance: 60_000 };
+    expect(
+      evaluateMigrationPreflight({ ...many, transparentUneconomic: true }),
+    ).toMatchObject({ shieldFirst: false, emptySwitch: false, residualZats: 60_000 });
+    expect(
+      evaluateMigrationPreflight({
+        ...many,
+        shieldedBalance: 0,
+        transparentUneconomic: true,
+      }),
+    ).toMatchObject({ emptySwitch: true, residualZats: 60_000 });
+  });
+
+  it('never switches on dust while funds are pending or the balance is unreadable', () => {
+    const dust = { ...ready, unshieldedBalance: 1, shieldedBalance: 0 };
+    for (const bad of [
+      { totalPending: 1 },
+      { isCached: true },
+      { unshieldedBalance: -1 },
+      { unshieldedBalance: NaN },
+    ]) {
+      const r = evaluateMigrationPreflight({ ...dust, ...bad });
+      expect(r).toMatchObject({ allowed: false, emptySwitch: false });
+    }
   });
 
   // Ordering: the earlier guard must win so the message points at the first thing to fix.
@@ -134,7 +212,7 @@ describe('evaluateMigrationPreflight', () => {
   it('shields first (above threshold) regardless of a zero shielded balance', () => {
     const r = evaluateMigrationPreflight({
       ...ready,
-      unshieldedBalance: SHIELDING_THRESHOLD_ZATS + 1,
+      unshieldedBalance: MOVABLE_TRANSPARENT,
       shieldedBalance: 0,
     });
     expect(r.allowed).toBe(true);

@@ -26,6 +26,11 @@ export const MIN_CONFIRMATIONS_UNTRUSTED = 10;
 // Rust `SHIELDING_THRESHOLD` in crates/webzjs-wallet/src/wallet.rs.
 export const SHIELDING_THRESHOLD_ZATS = 20000;
 
+// Lowest possible ZIP 317 fees: 15,000 zats to shield one transparent input, 10,000 to sweep shielded
+// notes. A balance that cannot pay them cannot be moved, so the migration leaves it in the legacy account.
+export const MIN_SHIELDING_FEE_ZATS = 15000;
+export const MIN_SWEEP_FEE_ZATS = 10000;
+
 // Minimum Snap version; passed to wallet_requestSnaps so an outdated Snap updates on
 // connect instead of failing with "Method not found" on the new RPCs.
 export const REQUIRED_SNAP_VERSION = '1.1.0';

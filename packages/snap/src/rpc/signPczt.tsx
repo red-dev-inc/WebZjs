@@ -1,14 +1,7 @@
 import {
-  Bold,
-  Box,
-  Copyable,
-  Divider,
-  Heading,
-  Text,
-} from '@metamask/snaps-sdk/jsx';
-import {
   SeedFingerprint,
   UnifiedSpendingKey,
+  decode_address_receivers,
   pczt_describe,
   pczt_validate,
   pczt_sign,
@@ -18,15 +11,9 @@ import type { SignPcztParams } from 'src/types';
 
 import { NETWORK } from '../config';
 import { getSeed, getActiveDerivationVersion } from '../utils/getSeed';
-import { classifyMigration } from '../utils/migrationDecision';
-import {
-  assessOutputs,
-  capitalizePool,
-  isSelfTransfer,
-  selfTransferClaimMatches,
-  shieldedInflow,
-  zatsToZec,
-} from '../utils/pcztDisplay';
+import { assessOutputs } from '../utils/pcztDisplay';
+
+import { buildSignPcztContent } from './signDialogContent';
 
 /**
  * A single output recovered from a PCZT by `pczt_describe`. Mirrors
@@ -45,14 +32,12 @@ type PcztOutputSummary = {
 
 /**
  * NU6.3 Path-A migration recognition. Mirrors `MigrationSummary` in
- * `crates/webzjs-common/src/pczt_summary.rs`. Present when the PCZT moves value
- * into the Ironwood pool.
+ * `crates/webzjs-common/src/pczt_summary.rs`. Present only when the PCZT moves the user's own
+ * shielded funds to their own Ironwood balance, never for a payment or a shield.
  */
 type MigrationSummary = {
   amount: number | bigint;
   source_pool: string;
-  to_self: boolean;
-  is_clean_path_a: boolean;
 };
 
 /** Trusted-display summary recovered from a PCZT. Mirrors `PcztSummary`. */
@@ -62,6 +47,10 @@ type PcztSummary = {
   total_in: number | bigint;
   total_out: number | bigint;
   fee: number | bigint;
+  sapling_in: number | bigint;
+  orchard_in: number | bigint;
+  ironwood_in: number | bigint;
+  transparent_in: number | bigint;
   expiry_height: number;
   lock_time: number;
   migration: MigrationSummary | null;
@@ -109,169 +98,58 @@ export async function signPczt(
     );
   }
 
-  // Decision facts derived from the verified outputs and the site's claim. A split
-  // payment can match the claimed total while routing value to an attacker, so the
-  // recipient count is checked too, not just the aggregate amount.
+  // The claimed-recipient cross-check and the self-transfer flag need the verified outputs. A
+  // split payment can match the claimed total while routing value to an attacker, so the
+  // recipient count matters too, not just the aggregate amount.
   const recipientOutputs = summary.outputs.filter((o) => !o.is_change);
-  const { verifiedOutgoing, claimedZats, amountMatches, multiplePayments } =
-    assessOutputs(summary.outputs, signDetails.amount);
-
-  // A self-transfer (e.g. shielding) moves funds only within the user's own wallet:
-  // every output is ours, so nothing leaves and the external-payment amount check
-  // does not apply. Show the value entering the shielded pool, and still check the
-  // site's claim against that verified inflow so a grossly wrong amount is flagged.
-  const selfTransfer = isSelfTransfer(summary.outputs);
-  const shieldedIntoWallet = shieldedInflow(summary.outputs);
-  const selfTransferClaimOk = selfTransferClaimMatches(
-    shieldedIntoWallet,
-    claimedZats,
+  const { selfTransfer } = assessOutputs(
+    summary.outputs,
+    signDetails.amount,
     BigInt(summary.fee),
   );
 
-  // Show the full user-entered address (verified in the core to pay the real receiver)
-  // so the user can compare it with who they meant to pay.
-  const verifiedSection = summary.outputs.flatMap((o) => {
-    if (o.is_change) {
-      return [
-        <Text>Change → your wallet</Text>,
-        <Text>{`  ${zatsToZec(o.value)} ZEC (${o.pool})`}</Text>,
-        ...(o.memo ? [<Text>{`  Memo: ${o.memo}`}</Text>] : []),
-      ];
+  // Defense in depth: the site also names who it intends to pay. Warn if no output pays that
+  // address, so a single-recipient substitution is not left entirely to the user's eye. The
+  // claimed address is untrusted text; if it cannot be decoded, leave the comparison to the user.
+  let recipientMismatch = false;
+  const claimedRecipient = signDetails.recipient?.trim();
+  if (
+    claimedRecipient &&
+    !selfTransfer &&
+    !summary.migration &&
+    recipientOutputs.length > 0
+  ) {
+    try {
+      const claimed = JSON.parse(
+        decode_address_receivers(NETWORK, claimedRecipient),
+      ) as {
+        orchard: string | null;
+        sapling: string | null;
+        transparent: string | null;
+      };
+      const paysClaimed = recipientOutputs.some((o) => {
+        const want =
+          o.pool === 'orchard' || o.pool === 'ironwood'
+            ? claimed.orchard
+            : o.pool === 'sapling'
+              ? claimed.sapling
+              : o.pool === 'transparent'
+                ? claimed.transparent
+                : null;
+        return want !== null && o.recipient === want;
+      });
+      recipientMismatch = !paysClaimed;
+    } catch {
+      recipientMismatch = false;
     }
-    const addr = o.user_address ?? o.recipient ?? '(unrecoverable — refused)';
-    return [
-      <Text>Pays:</Text>,
-      <Copyable value={addr} />,
-      <Text>
-        {`  ${zatsToZec(o.value)} ZEC (${o.pool})${
-          o.verified ? ' ✓ verified' : ' ⚠ UNVERIFIED'
-        }`}
-      </Text>,
-      ...(o.memo ? [<Text>{`  Memo: ${o.memo}`}</Text>] : []),
-    ];
-  });
+  }
 
-  // NU6.3 Path-A migration: when the PCZT moves value into Ironwood, lead with a
-  // migration-specific consent view carrying the authoritative (Layer A) amount and
-  // the mandatory ZIP-315 public-amount warning. `migration.amount` comes from the
-  // PCZT itself, not the caller. A destination that is not our own wallet is a hard
-  // red flag (funds would leave to a third party under the guise of "migration").
-  const migration = summary.migration;
-  const migrationClass = classifyMigration(migration);
-  const migrationSection = migration ? (
-    <Box>
-      <Heading>Migrate to Ironwood</Heading>
-      <Text>
-        Moving <Bold>{`${zatsToZec(migration.amount)} ZEC`}</Bold> from your{' '}
-        {capitalizePool(migration.source_pool)} balance into the Ironwood pool.
-      </Text>
-      <Text>
-        ⚠ <Bold>This amount will be revealed publicly on-chain.</Bold> Crossing
-        the pool boundary exposes the transfer amount; approving is your consent
-        to make it public.
-      </Text>
-      {migrationClass === 'clean-self' ? (
-        <Text>✓ Destination is your own wallet (self-migration).</Text>
-      ) : migrationClass === 'not-self' ? (
-        <Text>
-          ⚠ <Bold>WARNING: this does NOT migrate to your own wallet.</Bold> The
-          Ironwood funds go to another address. Do not approve unless you intend
-          to send them away.
-        </Text>
-      ) : (
-        <Text>
-          ⚠ <Bold>WARNING: this is not a clean self-migration.</Bold> Besides
-          the migration to your own wallet, this transaction carries additional
-          payments. Check every "Pays:" line above and do not approve unless you
-          intend them.
-        </Text>
-      )}
-      <Divider />
-    </Box>
-  ) : (
-    <Text> </Text>
-  );
-
-  const content = (
-    <Box>
-      <Heading>
-        {migration ? 'Migrate Zcash to Ironwood' : 'Sign Zcash transaction'}
-      </Heading>
-      <Text>Origin: {origin}</Text>
-      <Divider />
-      {migrationSection}
-      <Heading>Verified from the PCZT</Heading>
-      {verifiedSection}
-      {selfTransfer ? (
-        <Text>
-          Into your shielded pool:{' '}
-          <Bold>{`${zatsToZec(shieldedIntoWallet)} ZEC`}</Bold> · Fee:{' '}
-          <Bold>{`${zatsToZec(summary.fee)} ZEC`}</Bold>
-        </Text>
-      ) : (
-        <Text>
-          Total sent: <Bold>{`${zatsToZec(verifiedOutgoing)} ZEC`}</Bold> · Fee:{' '}
-          <Bold>{`${zatsToZec(summary.fee)} ZEC`}</Bold>
-        </Text>
-      )}
-      <Text>
-        Expires at block: <Bold>{String(summary.expiry_height)}</Bold>
-      </Text>
-      <Text>
-        Compare each "Pays" address above with the address you intended to pay.
-      </Text>
-      <Divider />
-      {selfTransfer ? (
-        <Box>
-          <Heading>Stays in your wallet</Heading>
-          <Text>
-            Every output pays your own wallet — no funds leave to another party.
-            This is a self-transfer, such as shielding.
-          </Text>
-          <Text>
-            The site described this as{' '}
-            <Bold>{`${signDetails.amount} ZEC`}</Bold>. Approve only if you
-            meant a self-transfer, not a payment to someone else.
-          </Text>
-          {!selfTransferClaimOk ? (
-            <Text>
-              ⚠ <Bold>WARNING</Bold>: the site requested {signDetails.amount}{' '}
-              ZEC but the PCZT moves {zatsToZec(shieldedIntoWallet)} ZEC into
-              your shielded pool. Do not approve unless you trust this.
-            </Text>
-          ) : (
-            <Text> </Text>
-          )}
-        </Box>
-      ) : (
-        <Box>
-          <Heading>Requested by site</Heading>
-          <Text>Amount: {`${signDetails.amount} ZEC`}</Text>
-          {!amountMatches ? (
-            <Text>
-              ⚠ <Bold>WARNING</Bold>: the site requested {signDetails.amount}{' '}
-              ZEC but the PCZT actually sends {zatsToZec(verifiedOutgoing)} ZEC.
-              Do not approve unless you trust this.
-            </Text>
-          ) : (
-            <Text> </Text>
-          )}
-          {multiplePayments ? (
-            <Text>
-              ⚠ <Bold>WARNING</Bold>: this transaction has{' '}
-              {String(recipientOutputs.length)} separate payments, but the site
-              described a single recipient. Check every "Pays:" line above —
-              funds may be going somewhere you did not intend.
-            </Text>
-          ) : (
-            <Text> </Text>
-          )}
-        </Box>
-      )}
-      <Divider />
-      <Text>Raw PCZT</Text>
-      <Copyable value={pcztHexTring} />
-    </Box>
+  const content = buildSignPcztContent(
+    summary,
+    signDetails,
+    pcztHexTring,
+    origin,
+    recipientMismatch,
   );
 
   const approved = await snap.request({

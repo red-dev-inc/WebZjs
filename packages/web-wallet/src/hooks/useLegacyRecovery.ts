@@ -10,7 +10,10 @@ import {
   persistPendingBroadcast,
   clearPendingBroadcast,
   getWalletIdentity,
+  type PendingOp,
 } from '../utils/pendingBroadcast';
+import { withSendLock } from '../utils/sendLock';
+import { assertNoOutstandingSend } from '../utils/settlePendingBroadcasts';
 import type { AccountBalanceReport } from '../utils/balanceDerivation';
 import { NU5_ACTIVATION, NETWORK } from '../config/constants';
 
@@ -241,15 +244,25 @@ export function useLegacyRecovery() {
   // Durable broadcast of a proved PCZT: record before submit (fail closed), clear only after a
   // confirmed flush, and rebroadcast (idempotent) if the node rejected an already-on-chain tx.
   const durableBroadcast = useCallback(
-    async (provedPczt: Pczt, accountId: number): Promise<void> => {
+    async (
+      provedPczt: Pczt,
+      accountId: number,
+      opType: PendingOp,
+    ): Promise<void> => {
       if (!state.webWallet) return;
       const reservationId = await persistPendingBroadcast(
         provedPczt.serialize(),
         accountId,
+        opType,
       );
-      const outcome = (await state.webWallet.pczt_send(
-        provedPczt,
-      )) as SendOutcome;
+      let outcome: SendOutcome;
+      try {
+        outcome = (await state.webWallet.pczt_send(provedPczt)) as SendOutcome;
+      } catch (sendErr) {
+        // Pre-broadcast failure: nothing submitted, drop the now-stale recovery record.
+        await clearPendingBroadcast(reservationId).catch(() => {});
+        throw sendErr;
+      }
       try {
         await flushDbToStoreOrThrow();
         await clearPendingBroadcast(reservationId).catch(() => {});
@@ -277,17 +290,23 @@ export function useLegacyRecovery() {
     setError(null);
     setStatus('shielding');
     try {
-      const pczt = await state.webWallet.pczt_shield(legacyAccountId);
-      const signedHex = (await invokeSnap({
-        method: 'signLegacyShield',
-        params: { pcztHexTring: Buffer.from(pczt.serialize()).toString('hex') },
-      })) as string;
-      const signedPczt = Pczt.from_bytes(hexToBytes(signedHex));
-      const provedPczt = Pczt.from_bytes(
-        await provePcztInWorker(signedPczt.serialize()),
-      );
+      // One transaction at a time per wallet, across tabs. Throws (nothing sent) if one is active.
+      await withSendLock(async () => {
+        // Heal and clear any durable broadcast record first; refuse if an ordinary send is still
+        // outstanding, so this shield can't spend notes a pending payment already spent.
+        await assertNoOutstandingSend(state.webWallet!, flushDbToStoreOrThrow);
+        const pczt = await state.webWallet!.pczt_shield(legacyAccountId);
+        const signedHex = (await invokeSnap({
+          method: 'signLegacyShield',
+          params: { pcztHexTring: Buffer.from(pczt.serialize()).toString('hex') },
+        })) as string;
+        const signedPczt = Pczt.from_bytes(hexToBytes(signedHex));
+        const provedPczt = Pczt.from_bytes(
+          await provePcztInWorker(signedPczt.serialize()),
+        );
 
-      await durableBroadcast(provedPczt, legacyAccountId);
+        await durableBroadcast(provedPczt, legacyAccountId, 'shield');
+      });
 
       await syncStateWithWallet();
       const { shielded, transparent } = readLegacyBalance(legacyAccountId);
@@ -305,6 +324,7 @@ export function useLegacyRecovery() {
     durableBroadcast,
     syncStateWithWallet,
     readLegacyBalance,
+    flushDbToStoreOrThrow,
   ]);
 
   // Sweep the legacy account's shielded balance to the portable (v2) address. Transparent legacy
@@ -318,17 +338,23 @@ export function useLegacyRecovery() {
         method: 'getPortableAddress',
       })) as string;
 
-      const pczt = await state.webWallet.pczt_sweep(legacyAccountId, toAddress);
-      const signedHex = (await invokeSnap({
-        method: 'signLegacyRecovery',
-        params: { pcztHexTring: Buffer.from(pczt.serialize()).toString('hex') },
-      })) as string;
-      const signedPczt = Pczt.from_bytes(hexToBytes(signedHex));
-      const provedPczt = Pczt.from_bytes(
-        await provePcztInWorker(signedPczt.serialize()),
-      );
+      // One transaction at a time per wallet, across tabs. Throws (nothing sent) if one is active.
+      await withSendLock(async () => {
+        // Heal and clear any durable broadcast record first; refuse if an ordinary send is still
+        // outstanding, so this sweep can't spend notes a pending payment already spent.
+        await assertNoOutstandingSend(state.webWallet!, flushDbToStoreOrThrow);
+        const pczt = await state.webWallet!.pczt_sweep(legacyAccountId, toAddress);
+        const signedHex = (await invokeSnap({
+          method: 'signLegacyRecovery',
+          params: { pcztHexTring: Buffer.from(pczt.serialize()).toString('hex') },
+        })) as string;
+        const signedPczt = Pczt.from_bytes(hexToBytes(signedHex));
+        const provedPczt = Pczt.from_bytes(
+          await provePcztInWorker(signedPczt.serialize()),
+        );
 
-      await durableBroadcast(provedPczt, legacyAccountId);
+        await durableBroadcast(provedPczt, legacyAccountId, 'recovery');
+      });
 
       await syncStateWithWallet();
       const { shielded, transparent } = readLegacyBalance(legacyAccountId);
@@ -346,6 +372,7 @@ export function useLegacyRecovery() {
     durableBroadcast,
     syncStateWithWallet,
     readLegacyBalance,
+    flushDbToStoreOrThrow,
   ]);
 
   return {

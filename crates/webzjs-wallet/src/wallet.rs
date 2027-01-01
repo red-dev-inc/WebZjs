@@ -67,7 +67,7 @@ use zip32::fingerprint::SeedFingerprint;
 const BATCH_SIZE: u32 = 10000; // Smaller batches = shorter CPU bursts with I/O pauses between them
 
 /// Minimum transparent balance for proposing a shielding transaction. Set just above the
-/// ZIP 317 shielding fee (a minimal shield is ~10,000 zat) rather than an arbitrary 100,000,
+/// ZIP 317 shielding fee (at least 15,000 zat) rather than an arbitrary 100,000,
 /// so small transparent balances can still be shielded instead of being stuck unspendable.
 /// Keep in sync with `SHIELDING_THRESHOLD_ZATS` in the web wallet.
 const SHIELDING_THRESHOLD: Zatoshis = Zatoshis::const_from_u64(20000);
@@ -617,7 +617,7 @@ where
         )
         .map_err(|e| {
             tracing::error!("pczt_shield: propose_shielding failed: {:?}", e);
-            Error::Generic(format!("Error when shielding: {e:?}"))
+            Error::from_proposal(e, |e| Error::Generic(format!("Error when shielding: {e}")))
         })?;
         tracing::info!("pczt_shield: proposal created successfully");
 
@@ -708,7 +708,7 @@ where
             Zatoshis::from_u64(value)?,
         )])?;
         let mut db = self.db.write().await;
-        let proposal = propose_transfer::<_, _, _,_, <W as WalletCommitmentTrees>::Error>(
+        let proposal = propose_transfer::<_, _, _, _, <W as WalletCommitmentTrees>::Error>(
             &mut *db,
             &self.network,
             account_id,
@@ -721,7 +721,11 @@ where
             None,
             None,
         )
-            .map_err(|e| Error::Generic(format!("something bad happened when calling propose transfer. Possibly insufficient balance... {e:?}")))?;
+        .map_err(|e| {
+            Error::from_proposal(e, |e| {
+                Error::Generic(format!("Could not build the payment: {e}"))
+            })
+        })?;
         tracing::info!("PCZT proposal created");
         let pczt = create_pczt_from_proposal::<
             _,
@@ -802,10 +806,12 @@ where
             None,
         )
         .map_err(|e| {
-            Error::Generic(format!(
-                "Could not build the migration sweep. Wait for sync to finish and shield any \
-                 transparent funds first, then retry. ({e:?})"
-            ))
+            Error::from_proposal(e, |e| {
+                Error::Generic(format!(
+                    "Could not build the migration sweep. Wait for sync to finish and shield any \
+                     transparent funds first, then retry. ({e})"
+                ))
+            })
         })?;
 
         let pczt = create_pczt_from_proposal::<

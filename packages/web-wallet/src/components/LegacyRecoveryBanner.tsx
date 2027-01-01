@@ -90,8 +90,14 @@ export default function LegacyRecoveryBanner({ enabled }: { enabled: boolean }) 
     <div className={card}>
       <div className={heading}>Legacy funds detected</div>
       <div className={body}>
-        Your old account holds about <b>{zatsToZec(shielded)} ZEC</b> of
-        shielded funds. Recover them into your portable account.
+        {shielded > 0 ? (
+          <>
+            Your old account holds about <b>{zatsToZec(shielded)} ZEC</b> of
+            shielded funds. Recover them into your portable account.
+          </>
+        ) : (
+          'Your old account holds transparent funds only.'
+        )}
       </div>
       <div className="text-[#595959] text-xs font-inter">
         Privacy note: this moves the balance in one transaction and may combine
