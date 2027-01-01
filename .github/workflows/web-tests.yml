@@ -15,10 +15,67 @@ jobs:
       - name: install wasm-pack
         uses: jetli/wasm-pack-action@v0.4.0
         with:
-          version: latest
+          version: v0.14.0
       
       - name: Install Just
         uses: extractions/setup-just@v2
 
       - name: Build
         run: just build
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: v0.14.0
+
+      - name: Install Just
+        uses: extractions/setup-just@v2
+
+      # The Wasm packages must exist before yarn links the workspace, and the Snap bundle
+      # imports them, so build them first (same order as the local build recipe).
+      - name: Build Wasm packages
+        run: just build
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - run: corepack enable
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      - name: Build the Snap bundle
+        run: yarn snap:build
+
+      # --runInBand: the boundary suite installs a Snap per file and flakes under parallel load.
+      - name: Snap unit tests
+        run: yarn workspace @zcashcommunitygrants/webzjs-zcash-snap run test --runInBand
+
+      - name: Web wallet unit tests
+        run: yarn workspace @zcashcommunitygrants/webzjs-web-wallet run test
+
+  js-advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - run: corepack enable
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      # Fail on a security advisory against a production dependency.
+      - name: JS dependency advisory scan
+        run: yarn npm audit --environment production --recursive

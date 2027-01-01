@@ -9,7 +9,8 @@ import Loader from '../components/Loader/Loader';
 const Home: React.FC = () => {
   const navigate = useNavigate();
   const { state, dispatch, initWallet } = useWebZjsContext();
-  const { getAccountData, connectWebZjsSnap, recoverWallet } = useWebZjsActions();
+  const { getAccountData, connectWebZjsSnap, recoverWallet, reconcilePendingBroadcast } =
+    useWebZjsActions();
   const { installedSnap } = useMetaMask();
   const { isPendingRequest } = useMetaMaskContext();
   const [showResetInstructions, setShowResetInstructions] = useState(false);
@@ -27,9 +28,9 @@ const Home: React.FC = () => {
       await initWallet();
       await connectWebZjsSnap();
       navigate('/dashboard/account-summary');
-    } catch (err: any) {
+    } catch (err: unknown) {
       // Handle user rejection gracefully (code 4001)
-      if (err?.code === 4001) {
+      if ((err as { code?: number })?.code === 4001) {
         console.log('User rejected MetaMask connection');
         return;
       }
@@ -51,6 +52,13 @@ const Home: React.FC = () => {
         try {
           const accountData = await getAccountData();
           if (accountData?.unifiedAddress) {
+            // Rebroadcast or clear any reservation left by an interrupted send before the dashboard
+            // enables new payments. Best-effort: the in-flight guard still protects if this fails.
+            try {
+              await reconcilePendingBroadcast();
+            } catch (reconcileErr) {
+              console.error('Pending-broadcast reconcile failed on restore:', reconcileErr);
+            }
             navigate('/dashboard/account-summary');
           } else {
             dispatch({ type: 'set-error', payload: 'Unified address not available for the active account' });
@@ -85,6 +93,12 @@ const Home: React.FC = () => {
         try {
           setRecovering(true);
           await recoverWallet();
+          // Reconcile any reservation from an interrupted send once the recovered account exists.
+          try {
+            await reconcilePendingBroadcast();
+          } catch (reconcileErr) {
+            console.error('Pending-broadcast reconcile failed after recovery:', reconcileErr);
+          }
           navigate('/dashboard/account-summary');
         } catch (err) {
           console.error('Auto-recovery failed:', err);
@@ -97,7 +111,7 @@ const Home: React.FC = () => {
     };
 
     homeReload();
-  }, [state.loading, state.activeAccount, state.initialized, installedSnap, navigate, dispatch, getAccountData, recoverWallet, initWallet]);
+  }, [state.loading, state.activeAccount, state.initialized, installedSnap, navigate, dispatch, getAccountData, recoverWallet, initWallet, reconcilePendingBroadcast]);
 
   return (
     <div className="home-page flex items-start md:items-center justify-center px-4 overflow-y-hidden">

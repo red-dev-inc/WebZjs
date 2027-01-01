@@ -14,7 +14,12 @@ import initWebzJSWallet, {
   WebWallet,
 } from '@zcashcommunitygrants/webzjs-wallet';
 import initWebzJSKeys from '@zcashcommunitygrants/webzjs-keys';
-import { MAINNET_LIGHTWALLETD_PROXY } from '../config/constants';
+import {
+  NETWORK,
+  LIGHTWALLETD_PROXY,
+  MIN_CONFIRMATIONS_TRUSTED,
+  MIN_CONFIRMATIONS_UNTRUSTED,
+} from '../config/constants';
 import { Snap } from '../types';
 import toast, { Toaster } from 'react-hot-toast';
 
@@ -28,6 +33,10 @@ export interface WebZjsState {
   syncInProgress: boolean;
   loading: boolean;
   initialized: boolean;
+  // True when a wallet was (re)built with no evidence of prior use, so it started scanning at the tip.
+  // A genuinely returning wallet whose local data was fully lost is indistinguishable from a new one
+  // here, so the UI offers a conservative full-history rescan rather than silently assuming it is new.
+  uncertainRecovery: boolean;
 }
 
 type Action =
@@ -38,7 +47,8 @@ type Action =
   | { type: 'set-active-account'; payload: number }
   | { type: 'set-sync-in-progress'; payload: boolean }
   | { type: 'set-loading'; payload: boolean }
-  | { type: 'set-initialized'; payload: boolean };
+  | { type: 'set-initialized'; payload: boolean }
+  | { type: 'set-uncertain-recovery'; payload: boolean };
 
 const initialState: WebZjsState = {
   webWallet: null,
@@ -50,6 +60,7 @@ const initialState: WebZjsState = {
   syncInProgress: false,
   loading: false,
   initialized: false,
+  uncertainRecovery: false,
 };
 
 function reducer(state: WebZjsState, action: Action): WebZjsState {
@@ -70,6 +81,8 @@ function reducer(state: WebZjsState, action: Action): WebZjsState {
       return { ...state, loading: action.payload };
     case 'set-initialized':
       return { ...state, initialized: action.payload };
+    case 'set-uncertain-recovery':
+      return { ...state, uncertainRecovery: action.payload };
     default:
       return state;
   }
@@ -118,21 +131,43 @@ export const WebZjsProvider = ({ children }: { children: React.ReactNode }) => {
       if (bytes) {
         console.info('Saved wallet detected. Restoring wallet from storage');
         try {
-          wallet = new WebWallet('main', MAINNET_LIGHTWALLETD_PROXY, 1, 1, bytes);
+          wallet = new WebWallet(
+            NETWORK,
+            LIGHTWALLETD_PROXY,
+            MIN_CONFIRMATIONS_TRUSTED,
+            MIN_CONFIRMATIONS_UNTRUSTED,
+            bytes,
+          );
         } catch (deserializeError) {
           console.warn(
             'Failed to restore wallet from storage (possibly incompatible format after upgrade). Creating fresh wallet.',
             deserializeError
           );
           toast.error('Wallet data incompatible after upgrade. Please re-sync your wallet.');
-          wallet = new WebWallet('main', MAINNET_LIGHTWALLETD_PROXY, 1, 1, null);
+          wallet = new WebWallet(
+            NETWORK,
+            LIGHTWALLETD_PROXY,
+            MIN_CONFIRMATIONS_TRUSTED,
+            MIN_CONFIRMATIONS_UNTRUSTED,
+            null,
+          );
         }
       } else {
         console.info('No saved wallet detected. Creating new wallet');
-        wallet = new WebWallet('main', MAINNET_LIGHTWALLETD_PROXY, 1, 1, null);
+        wallet = new WebWallet(
+          NETWORK,
+          LIGHTWALLETD_PROXY,
+          MIN_CONFIRMATIONS_TRUSTED,
+          MIN_CONFIRMATIONS_UNTRUSTED,
+          null,
+        );
       }
 
       dispatch({ type: 'set-web-wallet', payload: wallet });
+
+      // DEV-ONLY: expose the wallet for console inspection (per-pool balances, addresses).
+      if (process.env.NODE_ENV !== 'production')
+        (window as unknown as { __webWallet?: WebWallet }).__webWallet = wallet;
 
       // Retrieve summary (accounts, balances, etc.)
       const summary = await wallet.get_wallet_summary();

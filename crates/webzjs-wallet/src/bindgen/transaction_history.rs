@@ -156,11 +156,32 @@ struct TxAccumulator {
     expiry_height: Option<BlockHeight>,
 }
 
+/// The txid (hex) of a still-pending Sent transaction for this account, if any. A pending Sent tx
+/// may already be on-chain, so building a new payment that spends different notes while it is live
+/// risks paying the recipient twice. Pending txs sort to the top, so scanning all entries is exact.
+pub fn find_pending_sent_tx(
+    db: &MemoryWalletDb<Network>,
+    account_id: u32,
+    chain_tip_height: Option<u32>,
+) -> Result<Option<String>, Error> {
+    // The untrusted depth only affects how Received entries are classified; this scan inspects
+    // Sent entries, whose Pending/Confirmed status does not depend on it.
+    let history = extract_transaction_history(db, account_id, chain_tip_height, 0, u32::MAX, 0)?;
+    Ok(history
+        .transactions
+        .into_iter()
+        .find(|tx| {
+            tx.status == TransactionStatusType::Pending && tx.tx_type == TransactionType::Sent
+        })
+        .map(|tx| tx.txid))
+}
+
 /// Extract transaction history from the wallet database
 pub fn extract_transaction_history(
     db: &MemoryWalletDb<Network>,
     account_id: u32,
     chain_tip_height: Option<u32>,
+    untrusted_confirmations: u32,
     limit: u32,
     offset: u32,
 ) -> Result<TransactionHistoryResponse, Error> {
@@ -226,16 +247,16 @@ pub fn extract_transaction_history(
             zcash_client_backend::wallet::Recipient::External { output_pool, .. } => {
                 match output_pool {
                     zcash_protocol::PoolType::Transparent => "transparent",
-                    zcash_protocol::PoolType::Shielded(
-                        zcash_protocol::ShieldedProtocol::Sapling,
-                    ) => "sapling",
-                    zcash_protocol::PoolType::Shielded(
-                        zcash_protocol::ShieldedProtocol::Orchard,
-                    ) => "orchard",
+                    zcash_protocol::PoolType::Shielded(zcash_protocol::ShieldedPool::Sapling) => {
+                        "sapling"
+                    }
+                    zcash_protocol::PoolType::Shielded(zcash_protocol::ShieldedPool::Orchard) => {
+                        "orchard"
+                    }
                     // NU6.3 Ironwood pool.
-                    zcash_protocol::PoolType::Shielded(
-                        zcash_protocol::ShieldedProtocol::Ironwood,
-                    ) => "ironwood",
+                    zcash_protocol::PoolType::Shielded(zcash_protocol::ShieldedPool::Ironwood) => {
+                        "ironwood"
+                    }
                 }
             }
             zcash_client_backend::wallet::Recipient::EphemeralTransparent { .. } => "transparent",
@@ -310,11 +331,22 @@ pub fn extract_transaction_history(
 
             // Determine status
             let status = match acc.status {
-                Some(TransactionStatus::Mined(_)) => TransactionStatusType::Confirmed,
+                // A received (untrusted) transaction is shown as confirmed only once it reaches
+                // the untrusted confirmation depth; until then it is still settling.
+                Some(TransactionStatus::Mined(_)) => {
+                    if tx_type == TransactionType::Received
+                        && confirmations < untrusted_confirmations
+                    {
+                        TransactionStatusType::Pending
+                    } else {
+                        TransactionStatusType::Confirmed
+                    }
+                }
                 Some(TransactionStatus::NotInMainChain) => {
-                    // Check if expired
+                    // Expired only strictly past expiry_height: a tx is still mineable at
+                    // height == expiry_height, so `<=` would free its notes one block too early.
                     if let (Some(expiry), Some(tip)) = (acc.expiry_height, chain_tip_height) {
-                        if u32::from(expiry) <= tip {
+                        if u32::from(expiry) < tip {
                             TransactionStatusType::Expired
                         } else {
                             TransactionStatusType::Pending

@@ -3,6 +3,7 @@ import { ZcashYellowPNG } from '../../assets';
 import PageHeading from '../../components/PageHeading/PageHeading';
 import useBalance from '../../hooks/useBalance';
 import { zatsToZec } from '../../utils';
+import { SHIELDING_THRESHOLD_ZATS } from '../../config/constants';
 import Button from 'src/components/Button/Button';
 import { useWebZjsActions } from 'src/hooks';
 import { usePczt } from 'src/hooks/usePCZT';
@@ -24,7 +25,13 @@ export function ShieldBalance(): React.JSX.Element {
   });
 
   const { getAccountData } = useWebZjsActions();
-  const { handlePcztShieldTransaction, pcztTransferStatus } = usePczt();
+  const {
+    handlePcztShieldTransaction,
+    pcztTransferStatus,
+    lastError,
+    broadcastTxid,
+    rebroadcastPendingTx,
+  } = usePczt();
   const [shieldStatus, setShieldStatus] = useState(ShieldStatus.DEFAULT);
 
   useEffect(() => {
@@ -42,16 +49,21 @@ export function ShieldBalance(): React.JSX.Element {
 
   const handleShieldBalance = () => {
     setShieldStatus(ShieldStatus.SHIELDING);
-    handlePcztShieldTransaction(1, addresses.unifiedAddress, unshieldedBalance.toString());
+    // Pass the amount in ZEC (converted once) — the snap parses signDetails.amount as
+    // ZEC, so passing the raw zatoshi count here read as 1 ZEC = 100,000,000 ZEC.
+    handlePcztShieldTransaction(
+      1,
+      addresses.unifiedAddress,
+      zatsToZec(unshieldedBalance).toFixed(8),
+    );
   }
 
-  const isMinimalShieldAmount = useMemo(()=>{
-    // Need at least 0.001 ZEC + fee buffer (0.0015 ZEC total minimum)
-    // This accounts for the transaction fee which is deducted from the balance
-    const MINIMUM_SHIELD_AMOUNT = 100000; // 0.001 ZEC
-    const FEE_BUFFER = 50000; // 0.0005 ZEC conservative fee estimate
-    return unshieldedBalance > (MINIMUM_SHIELD_AMOUNT + FEE_BUFFER);
-  },[unshieldedBalance])
+  const isMinimalShieldAmount = useMemo(() => {
+    // Enable exactly when pczt_shield would accept it — the same threshold the wallet uses,
+    // with no extra buffer, so there is no balance range that the button blocks but the
+    // wallet would shield.
+    return unshieldedBalance > SHIELDING_THRESHOLD_ZATS;
+  }, [unshieldedBalance]);
 
   return (
     <div className="flex flex-col w-full">
@@ -104,7 +116,7 @@ export function ShieldBalance(): React.JSX.Element {
                 />
                 {!isMinimalShieldAmount && (
                   <div className="text-red-500 text-sm mt-2">
-                    Minimum balance required: 0.0015 ZEC (includes transaction fees). Your balance: {zatsToZec(unshieldedBalance)} ZEC
+                    Shielding needs a balance above {zatsToZec(SHIELDING_THRESHOLD_ZATS).toFixed(4)} ZEC to cover the network fee. Your balance: {zatsToZec(unshieldedBalance)} ZEC
                   </div>
                 )}
               </div>
@@ -117,6 +129,9 @@ export function ShieldBalance(): React.JSX.Element {
           pcztTransferStatus={pcztTransferStatus}
           resetForm={() => { }}
           isShieldTransaction={true}
+          errorMessage={lastError}
+          broadcastTxid={broadcastTxid}
+          onRebroadcast={rebroadcastPendingTx}
         />
       )}
 

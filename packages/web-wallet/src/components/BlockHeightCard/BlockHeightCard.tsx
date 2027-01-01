@@ -7,7 +7,7 @@ const ZCASH_SAPLING_ACTIVATION = 419200;
 export const BlockHeightCard: FC<{
   state: WebZjsState;
   syncedFrom?: string;
-  onFullResync?: (customBirthday?: number) => Promise<void>;
+  onFullResync?: (customBirthday?: number) => Promise<void | boolean>;
 }> = ({ state, syncedFrom, onFullResync }) => {
   const [showConfirm, setShowConfirm] = useState(false);
   const [customBirthday, setCustomBirthday] = useState('');

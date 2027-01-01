@@ -32,4 +32,13 @@ export interface SnapState {
   webWalletSyncStartBlock: string;
   lastKnownBalance: LastKnownBalance | null;
   hasPendingTx: boolean | null;
+  // Key-derivation version for this account. Absent → legacy v1. Set to 2 by the
+  // Snap's completeMigration; the dApp cannot change it (see snap setSnapState.tsx).
+  derivationVersion?: 1 | 2;
+  // Txid of an in-flight migration sweep (durable mirror of the IndexedDB marker).
+  pendingMigrationTxid?: string | null;
+  // Legacy (v1) seed fingerprint this account migrated FROM, recorded by the Snap's completeMigration.
+  // Lets the dApp confirm a browser wallet still on this fingerprint is this account's own legacy side
+  // before auto-rebuilding it onto the portable account. Not secret (an account label).
+  migratedFromFingerprint?: string | null;
 }

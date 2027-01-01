@@ -1,25 +1,19 @@
 import {
-  Bold,
-  Box,
-  Copyable,
-  Divider,
-  Heading,
-  Text,
-} from '@metamask/snaps-sdk/jsx';
-import {
   SeedFingerprint,
   UnifiedSpendingKey,
+  decode_address_receivers,
   pczt_describe,
   pczt_validate,
   pczt_sign,
   Pczt,
 } from '@zcashcommunitygrants/webzjs-keys';
-import { getSeed } from '../utils/getSeed';
-import { SignPcztParams } from 'src/types';
+import type { SignPcztParams } from 'src/types';
 
-/** Network the Snap operates on (coinType 133 = Zcash mainnet). */
-const NETWORK = 'main';
-const ZATS_PER_ZEC = 100_000_000n;
+import { NETWORK } from '../config';
+import { getSeed, getActiveDerivationVersion } from '../utils/getSeed';
+import { assessOutputs } from '../utils/pcztDisplay';
+
+import { buildSignPcztContent } from './signDialogContent';
 
 /**
  * A single output recovered from a PCZT by `pczt_describe`. Mirrors
@@ -28,6 +22,7 @@ const ZATS_PER_ZEC = 100_000_000n;
 type PcztOutputSummary = {
   pool: string;
   recipient: string | null;
+  user_address: string | null;
   value: number | bigint;
   memo: string | null;
   is_change: boolean;
@@ -37,13 +32,12 @@ type PcztOutputSummary = {
 
 /**
  * NU6.3 Path-A migration recognition. Mirrors `MigrationSummary` in
- * `crates/webzjs-common/src/pczt_summary.rs`. Present when the PCZT moves value
- * into the Ironwood pool.
+ * `crates/webzjs-common/src/pczt_summary.rs`. Present only when the PCZT moves the user's own
+ * shielded funds to their own Ironwood balance, never for a payment or a shield.
  */
 type MigrationSummary = {
   amount: number | bigint;
-  to_self: boolean;
-  is_clean_path_a: boolean;
+  source_pool: string;
 };
 
 /** Trusted-display summary recovered from a PCZT. Mirrors `PcztSummary`. */
@@ -53,47 +47,27 @@ type PcztSummary = {
   total_in: number | bigint;
   total_out: number | bigint;
   fee: number | bigint;
+  sapling_in: number | bigint;
+  orchard_in: number | bigint;
+  ironwood_in: number | bigint;
+  transparent_in: number | bigint;
+  expiry_height: number;
+  lock_time: number;
   migration: MigrationSummary | null;
 };
-
-/** Parse a ZEC decimal string into zatoshis, without floating-point error. */
-function zecToZats(zec: string): bigint {
-  const [whole, fracRaw = ''] = zec.trim().split('.');
-  // ZEC has exactly 8 decimal places (zatoshis). Reject extra precision rather
-  // than silently truncating it — a truncated claim could otherwise match the
-  // verified amount and suppress the mismatch warning. See SECURITY_REPORT.md
-  // Finding 3.
-  if (fracRaw.length > 8) {
-    throw new Error(`amount has more than 8 decimal places: ${zec}`);
-  }
-  const frac = (fracRaw + '00000000').slice(0, 8);
-  return BigInt(whole || '0') * ZATS_PER_ZEC + BigInt(frac || '0');
-}
-
-/** Format zatoshis as a ZEC string with 8 decimal places. */
-function zatsToZec(zats: number | bigint): string {
-  const z = BigInt(zats);
-  const frac = (z % ZATS_PER_ZEC).toString().padStart(8, '0');
-  return `${z / ZATS_PER_ZEC}.${frac}`;
-}
-
-/** Abbreviate a long address for display. */
-function shortAddr(addr: string | null): string {
-  if (!addr) return '(unrecoverable — refused)';
-  return addr.length > 32 ? `${addr.slice(0, 18)}…${addr.slice(-10)}` : addr;
-}
 
 export async function signPczt(
   { pcztHexTring, signDetails }: SignPcztParams,
   origin: string,
 ): Promise<string> {
-  if (!/^[0-9a-fA-F]+$/.test(pcztHexTring)) {
-    throw new Error('pcztHexTring must be valid hex');
+  // Odd-length hex would be silently truncated by Buffer.from.
+  if (!/^[0-9a-fA-F]+$/.test(pcztHexTring) || pcztHexTring.length % 2 !== 0) {
+    throw new Error('pcztHexTring must be valid, even-length hex');
   }
   const pcztUint8Array = new Uint8Array(Buffer.from(pcztHexTring, 'hex'));
   const pczt = Pczt.from_bytes(pcztUint8Array);
 
-  const seed = await getSeed();
+  const seed = await getSeed(await getActiveDerivationVersion());
   const spendingKey = new UnifiedSpendingKey(NETWORK, seed, 0);
   const seedFp = new SeedFingerprint(seed);
   const ufvk = spendingKey.to_unified_full_viewing_key();
@@ -124,102 +98,58 @@ export async function signPczt(
     );
   }
 
+  // The claimed-recipient cross-check and the self-transfer flag need the verified outputs. A
+  // split payment can match the claimed total while routing value to an attacker, so the
+  // recipient count matters too, not just the aggregate amount.
   const recipientOutputs = summary.outputs.filter((o) => !o.is_change);
-  const verifiedOutgoing = recipientOutputs.reduce(
-    (acc, o) => acc + BigInt(o.value),
-    0n,
+  const { selfTransfer } = assessOutputs(
+    summary.outputs,
+    signDetails.amount,
+    BigInt(summary.fee),
   );
 
-  // Defense-in-depth: compare the site's claim against the verified output.
-  // The amount is authoritative; the recipient is shown for the user to eyeball
-  // (a full Unified Address won't string-match our orchard-only re-encoding).
-  const claimedZats = zecToZats(signDetails.amount);
-  const amountMatches = claimedZats === verifiedOutgoing;
-  const recipientMatches = recipientOutputs.some(
-    (o) => o.recipient === signDetails.recipient,
-  );
+  // Defense in depth: the site also names who it intends to pay. Warn if no output pays that
+  // address, so a single-recipient substitution is not left entirely to the user's eye. The
+  // claimed address is untrusted text; if it cannot be decoded, leave the comparison to the user.
+  let recipientMismatch = false;
+  const claimedRecipient = signDetails.recipient?.trim();
+  if (
+    claimedRecipient &&
+    !selfTransfer &&
+    !summary.migration &&
+    recipientOutputs.length > 0
+  ) {
+    try {
+      const claimed = JSON.parse(
+        decode_address_receivers(NETWORK, claimedRecipient),
+      ) as {
+        orchard: string | null;
+        sapling: string | null;
+        transparent: string | null;
+      };
+      const paysClaimed = recipientOutputs.some((o) => {
+        const want =
+          o.pool === 'orchard' || o.pool === 'ironwood'
+            ? claimed.orchard
+            : o.pool === 'sapling'
+              ? claimed.sapling
+              : o.pool === 'transparent'
+                ? claimed.transparent
+                : null;
+        return want !== null && o.recipient === want;
+      });
+      recipientMismatch = !paysClaimed;
+    } catch {
+      recipientMismatch = false;
+    }
+  }
 
-  const verifiedSection = summary.outputs.flatMap((o) => [
-    <Text>
-      {o.is_change ? 'Change → your wallet' : 'Pays'}:{' '}
-      <Bold>{shortAddr(o.recipient)}</Bold>
-    </Text>,
-    <Text>
-      {`  ${zatsToZec(o.value)} ZEC (${o.pool})${
-        o.verified ? ' ✓ verified' : ' ⚠ UNVERIFIED'
-      }`}
-    </Text>,
-  ]);
-
-  // NU6.3 Path-A migration: when the PCZT moves value into Ironwood, lead with a
-  // migration-specific consent view carrying the authoritative (Layer A) amount and
-  // the mandatory ZIP-315 public-amount warning. `migration.amount` comes from the
-  // PCZT itself, not the caller. A destination that is not our own wallet is a hard
-  // red flag (funds would leave to a third party under the guise of "migration").
-  const migration = summary.migration;
-  const migrationSection = migration ? (
-    <Box>
-      <Heading>Migrate to Ironwood</Heading>
-      <Text>
-        Moving <Bold>{`${zatsToZec(migration.amount)} ZEC`}</Bold> from your Orchard
-        balance into the Ironwood pool.
-      </Text>
-      <Text>
-        ⚠ <Bold>This amount will be revealed publicly on-chain.</Bold> Crossing the
-        pool boundary exposes the transfer amount; approving is your consent to make
-        it public.
-      </Text>
-      {migration.to_self ? (
-        <Text>✓ Destination is your own wallet (self-migration).</Text>
-      ) : (
-        <Text>
-          ⚠ <Bold>WARNING: this does NOT migrate to your own wallet.</Bold> The
-          Ironwood funds go to another address. Do not approve unless you intend to
-          send them away.
-        </Text>
-      )}
-      <Divider />
-    </Box>
-  ) : (
-    <Text> </Text>
-  );
-
-  const content = (
-    <Box>
-      <Heading>{migration ? 'Migrate Zcash to Ironwood' : 'Sign Zcash transaction'}</Heading>
-      <Text>Origin: {origin}</Text>
-      <Divider />
-      {migrationSection}
-      <Heading>Verified from the PCZT</Heading>
-      {verifiedSection}
-      <Text>
-        Total sent: <Bold>{`${zatsToZec(verifiedOutgoing)} ZEC`}</Bold> · Fee:{' '}
-        <Bold>{`${zatsToZec(summary.fee)} ZEC`}</Bold>
-      </Text>
-      <Divider />
-      <Heading>Requested by site</Heading>
-      <Text>Recipient: {shortAddr(signDetails.recipient)}</Text>
-      <Text>Amount: {`${signDetails.amount} ZEC`}</Text>
-      {!amountMatches ? (
-        <Text>
-          ⚠ <Bold>WARNING</Bold>: the site requested {signDetails.amount} ZEC but
-          the PCZT actually sends {zatsToZec(verifiedOutgoing)} ZEC. Do not
-          approve unless you trust this.
-        </Text>
-      ) : (
-        <Text> </Text>
-      )}
-      {!recipientMatches ? (
-        <Text>
-          ⚠ Confirm the verified recipient above matches who you intended to pay.
-        </Text>
-      ) : (
-        <Text> </Text>
-      )}
-      <Divider />
-      <Text>Raw PCZT</Text>
-      <Copyable value={pcztHexTring} />
-    </Box>
+  const content = buildSignPcztContent(
+    summary,
+    signDetails,
+    pcztHexTring,
+    origin,
+    recipientMismatch,
   );
 
   const approved = await snap.request({

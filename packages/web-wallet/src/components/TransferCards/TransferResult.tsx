@@ -12,6 +12,8 @@ interface TransferResultProps {
   resetForm: TransferBalanceFormType['resetForm'];
   isShieldTransaction?: boolean;
   errorMessage?: string | null;
+  broadcastTxid?: string | null;
+  onRebroadcast?: () => void | Promise<void>;
 }
 
 export function TransferResult({
@@ -19,6 +21,8 @@ export function TransferResult({
   resetForm,
   isShieldTransaction,
   errorMessage,
+  broadcastTxid,
+  onRebroadcast,
 }: TransferResultProps): React.JSX.Element {
   const navigate = useNavigate();
 
@@ -59,6 +63,64 @@ export function TransferResult({
             variant="primary"
             onClick={() => resetForm()}
             label={'Try Again'}
+          />
+        )}
+      </TransactionStatusCard>
+
+    case PcztTransferStatus.BROADCAST_UNKNOWN:
+      // The tx is stored and may already be on-chain. Offer a rebroadcast of the SAME tx
+      // (idempotent) — never a fresh payment, which could pay the recipient twice.
+      return <TransactionStatusCard
+        headText={`${actionWord} still pending`}
+        statusMessage={
+          errorMessage ||
+          'This transaction may have been broadcast and could still be mined. Rebroadcast it ' +
+            'or wait — do not create a new payment.'
+        }
+        icon={<WarningSVG />}
+      >
+        {broadcastTxid && (
+          <>
+            <div className="text-center text-[#4f4f4f] text-sm font-['Roboto'] break-all">
+              Pending transaction: {broadcastTxid}
+            </div>
+            <Button
+              variant="primary"
+              onClick={() => onRebroadcast?.()}
+              label={'Rebroadcast transaction'}
+            />
+          </>
+        )}
+        <Button
+          variant="secondary"
+          classNames="border-[#0e0e0e]"
+          onClick={() =>
+            navigate('/dashboard/account-summary', { replace: true })
+          }
+          label={'Check status in Account Summary'}
+        />
+      </TransactionStatusCard>
+
+    case PcztTransferStatus.SEND_BLOCKED:
+      // Nothing was built, so there is nothing to rebroadcast; every new attempt is checked again.
+      return <TransactionStatusCard
+        headText={`${actionWord} not started`}
+        statusMessage={errorMessage || 'Nothing was sent.'}
+        icon={<WarningSVG />}
+      >
+        <Button
+          variant="primary"
+          onClick={() =>
+            navigate('/dashboard/account-summary', { replace: true })
+          }
+          label={'Check status in Account Summary'}
+        />
+        {!isShieldTransaction && (
+          <Button
+            variant="secondary"
+            classNames="border-[#0e0e0e]"
+            onClick={() => resetForm()}
+            label={'Back to Transfer'}
           />
         )}
       </TransactionStatusCard>

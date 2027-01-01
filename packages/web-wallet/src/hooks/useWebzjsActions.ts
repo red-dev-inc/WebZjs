@@ -6,12 +6,37 @@ import { useMetaMask } from './snaps/useMetaMask';
 import { useInvokeSnap } from './snaps/useInvokeSnap';
 import { useRequestSnap } from './snaps/useRequestSnap';
 import { SeedFingerprint, WebWallet } from '@zcashcommunitygrants/webzjs-wallet';
-import { MAINNET_LIGHTWALLETD_PROXY } from '../config/constants';
+import {
+  getPendingBroadcasts,
+  setWalletIdentity,
+  setUncertainRecoveryFlag,
+  getUncertainRecoveryFlag,
+} from '../utils/pendingBroadcast';
+import {
+  NETWORK,
+  LIGHTWALLETD_PROXY,
+  REQUIRED_SNAP_VERSION,
+  NU5_ACTIVATION,
+  MIN_CONFIRMATIONS_TRUSTED,
+  MIN_CONFIRMATIONS_UNTRUSTED,
+} from '../config/constants';
 import { SnapState } from '../types/snap';
+import { SendLockError, withSendLock } from '../utils/sendLock';
+import { settlePendingBroadcasts } from '../utils/settlePendingBroadcasts';
+import { resolveRebuildBirthday } from '../utils/rebuildBirthday';
 
 // Synchronous guard: prevents triggerRescan from overlapping with fullResync.
 // Module-level so it's shared across all hook instances and immune to stale closures.
 let _fullResyncActive = false;
+
+// Max sync passes per sync/resync call before giving up and letting the auto-sync
+// interval continue catching up.
+const MAX_SYNC_ROUNDS = 20;
+
+// Clamp a birthday to >= NU5: nothing shielded exists earlier, so a bogus value
+// (1, NaN) would otherwise scan from near genesis at full CPU.
+const clampBirthdayToNU5 = (b: number | undefined): number | undefined =>
+  b === undefined || !Number.isFinite(b) ? undefined : Math.max(Math.floor(b), NU5_ACTIVATION);
 
 interface SyncOptions {
   skipBalanceCache?: boolean;
@@ -23,10 +48,23 @@ interface WebzjsActions {
   >;
   triggerRescan: () => Promise<void>;
   flushDbToStore: () => Promise<void>;
+  flushDbToStoreOrThrow: () => Promise<void>;
+  reconcilePendingBroadcast: () => Promise<void>;
   syncStateWithWallet: (options?: SyncOptions) => Promise<void>;
   connectWebZjsSnap: () => Promise<void>;
-  fullResync: (customBirthday?: number) => Promise<void>;
+  fullResync: (
+    customBirthday?: number,
+    opts?: {
+      persistBirthday?: boolean;
+      credentials?: { viewingKey: string; seedFingerprint: string };
+    },
+  ) => Promise<boolean>;
   recoverWallet: () => Promise<void>;
+  // Conservative recovery for an ambiguous returning-vs-new wallet: rebuild from NU5 (the earliest
+  // block any shielded funds could exist) so a returning user's pre-tip history is recovered.
+  conservativeRescan: () => Promise<void>;
+  // Restore the ambiguous-recovery offer from durable storage after a reload.
+  rehydrateUncertainRecovery: () => Promise<void>;
 }
 
 async function withRetry<T>(
@@ -51,7 +89,19 @@ export function useWebZjsActions(): WebzjsActions {
   const { installedSnap } = useMetaMask();
   const { refreshSnapState } = useMetaMaskContext();
   const invokeSnap = useInvokeSnap();
-  const requestSnap = useRequestSnap();
+  // Require a min Snap version so an outdated Snap updates on connect.
+  const requestSnap = useRequestSnap(undefined, REQUIRED_SNAP_VERSION);
+
+  // Set the ambiguous-recovery flag in both React state (for the current render) and durable storage
+  // (so the "scan full history" offer survives a reload, which loads the stored wallet without
+  // re-running the recovery decision).
+  const setUncertainRecovery = useCallback(
+    async (value: boolean): Promise<void> => {
+      dispatch({ type: 'set-uncertain-recovery', payload: value });
+      await setUncertainRecoveryFlag(value);
+    },
+    [dispatch],
+  );
 
   // Refs for values read inside triggerRescan but that shouldn't cause it to be recreated
   const fullySyncedRef = useRef(state.summary?.fully_scanned_height);
@@ -80,6 +130,9 @@ export function useWebZjsActions(): WebzjsActions {
     }
 
     const merged: SnapState = {
+      // Preserve any existing fields (e.g. derivationVersion set by completeMigration)
+      // that aren't in the explicit shape below, so a routine state write doesn't wipe them.
+      ...existing,
       webWalletSyncStartBlock: birthday ?? '',
       lastKnownBalance: existing?.lastKnownBalance ?? null,
       hasPendingTx: existing?.hasPendingTx ?? null,
@@ -91,7 +144,10 @@ export function useWebZjsActions(): WebzjsActions {
       await set('birthdayBlock', String(merged.webWalletSyncStartBlock));
     }
 
-    await invokeSnap({ method: 'setSnapStete', params: merged });
+    await invokeSnap({
+      method: 'setSnapStete',
+      params: merged as unknown as Record<string, unknown>,
+    });
     await refreshSnapState();
   }, [invokeSnap, refreshSnapState]);
 
@@ -138,13 +194,17 @@ export function useWebZjsActions(): WebzjsActions {
   const cacheBalanceInSnap = useCallback(async (balanceReport: {
     sapling_balance?: number;
     orchard_balance?: number;
+    ironwood_balance?: number;
     unshielded_balance?: number;
     pending_change?: number;
     pending_spendable?: number;
   } | null, force = false) => {
     if (!balanceReport) return;
 
-    const confirmed = (balanceReport.sapling_balance ?? 0) + (balanceReport.orchard_balance ?? 0);
+    const confirmed =
+      (balanceReport.sapling_balance ?? 0) +
+      (balanceReport.orchard_balance ?? 0) +
+      (balanceReport.ironwood_balance ?? 0);
     const unshielded = balanceReport.unshielded_balance ?? 0;
     const pending = (balanceReport.pending_change ?? 0) + (balanceReport.pending_spendable ?? 0);
     const total = confirmed + unshielded + pending;
@@ -225,6 +285,32 @@ export function useWebZjsActions(): WebzjsActions {
     }
   }, [state.webWallet, dispatch]);
 
+  // Persist the wallet DB and throw on failure. Use this on the broadcast path so a swallowed
+  // write error can't leave the double-pay guard without its on-disk evidence.
+  const flushDbToStoreOrThrow = useCallback(async () => {
+    if (!state.webWallet) throw new Error('Wallet not initialized');
+    const bytes = await state.webWallet.db_to_bytes();
+    await set('wallet', bytes);
+  }, [state.webWallet]);
+
+  // On load, recover any transaction whose broadcast may have been interrupted before its DB state
+  // was persisted, and retire the records of payments that have since been mined or expired. Under
+  // the send lock, so it can't act on a record another tab is still submitting; that tab, or the next
+  // send, settles it instead.
+  const reconcilePendingBroadcast = useCallback(async () => {
+    const wallet = state.webWallet;
+    if (!wallet) return;
+    if ((await getPendingBroadcasts()).length === 0) return;
+    try {
+      await withSendLock(() =>
+        settlePendingBroadcasts(wallet, flushDbToStoreOrThrow),
+      );
+    } catch (e) {
+      if (!(e instanceof SendLockError)) throw e;
+      console.info('Pending-broadcast recovery deferred:', e.message);
+    }
+  }, [state.webWallet, flushDbToStoreOrThrow]);
+
   const connectWebZjsSnap = useCallback(async () => {
     try {
       await requestSnap();
@@ -243,39 +329,67 @@ export function useWebZjsActions(): WebzjsActions {
         // Account already exists - just set it as active and sync
         const existingAccountId = existingSummary.account_balances[0][0];
         dispatch({ type: 'set-active-account', payload: existingAccountId });
+        // Recover any broadcast interrupted before its state was persisted last session.
+        await reconcilePendingBroadcast();
         await syncStateWithWallet();
         return;
       }
 
-      // No existing account - create one using latest block as birthday
-      // Users can do a full resync from the app if they need an earlier birthday
-      const latestBlockBigInt = await state.webWallet.get_latest_block();
-      const latestBlock = Number(latestBlockBigInt);
-      const birthdayBlock = latestBlock;
-
-      await set('birthdayBlock', String(birthdayBlock));
-      await updateSnapState({ webWalletSyncStartBlock: String(latestBlock) });
-
-      const viewingKey = (await invokeSnap({
-        method: 'getViewingKey',
-      })) as string;
-
-      const seedFingerprintResult = await invokeSnap({
-        method: 'getSeedFingerprint',
+      // No account in this (possibly fresh) wallet. A brand-new wallet starts at the tip; a returning
+      // wallet whose local data was cleared must scan from its saved birthday — or, if none survived,
+      // conservatively from NU5 — so earlier deposits are not skipped.
+      const snapStateForBirthday = (await invokeSnap({
+        method: 'getSnapStete',
+      })) as SnapState | null;
+      const fromSnap = Number(snapStateForBirthday?.webWalletSyncStartBlock);
+      const fromIdb = Number(await get('birthdayBlock'));
+      const latestBlock = Number(await state.webWallet.get_latest_block());
+      // A stored wallet blob still present here means it could not be loaded (incompatible/old format)
+      // — evidence of prior use, so don't treat this as a brand-new wallet starting from the tip.
+      const hadStoredWallet = (await get('wallet')) != null;
+      const snapBirthday =
+        Number.isFinite(fromSnap) && fromSnap > 0 ? fromSnap : undefined;
+      const idbBirthday =
+        Number.isFinite(fromIdb) && fromIdb > 0 ? fromIdb : undefined;
+      const hasPriorActivity =
+        snapStateForBirthday?.lastKnownBalance != null ||
+        snapStateForBirthday?.derivationVersion === 2 ||
+        hadStoredWallet;
+      const birthdayBlock = resolveRebuildBirthday({
+        snapBirthday,
+        idbBirthday,
+        hasPriorActivity,
+        latestBlock,
       });
 
-      const hexString = typeof seedFingerprintResult === 'string'
-        ? seedFingerprintResult
-        : typeof seedFingerprintResult === 'object' && seedFingerprintResult !== null && 'data' in seedFingerprintResult
-          ? Array.from(seedFingerprintResult.data as number[]).map((b: number) => b.toString(16).padStart(2, '0')).join('')
-          : String(seedFingerprintResult);
-
-      const seedFingerprintUint8Array = new Uint8Array(
-        (hexString.match(/.{1,2}/g) || []).map((byte: string) => parseInt(byte, 16)),
+      // Ambiguous returning-vs-new wallet (no prior-use signal, no saved birthday): flag for the UI
+      // to offer a conservative full-history rescan instead of silently assuming a brand-new wallet.
+      // Persisted (not just React state) so the offer stays discoverable across a reload, which loads
+      // the stored wallet without re-running this path.
+      await setUncertainRecovery(
+        !hasPriorActivity &&
+          snapBirthday === undefined &&
+          idbBirthday === undefined,
       );
 
+      await set('birthdayBlock', String(birthdayBlock));
+      await updateSnapState({ webWalletSyncStartBlock: String(birthdayBlock) });
+
+      // Viewing key and seed fingerprint come from one consent-gated call, so the account
+      // identifier is never disclosed silently in a separate request.
+      const { viewingKey, seedFingerprint: seedFingerprintHex } =
+        (await invokeSnap({
+          method: 'getViewingKey',
+        })) as { viewingKey: string; seedFingerprint: string };
+      // Scope any durable broadcast record to this wallet's identity.
+      await setWalletIdentity(seedFingerprintHex);
+
       const seedFingerprint = SeedFingerprint.from_bytes(
-        seedFingerprintUint8Array,
+        new Uint8Array(
+          (seedFingerprintHex.match(/.{1,2}/g) || []).map((byte: string) =>
+            parseInt(byte, 16),
+          ),
+        ),
       );
 
       const account_id = await state.webWallet.create_account_ufvk(
@@ -306,8 +420,10 @@ export function useWebZjsActions(): WebzjsActions {
     dispatch,
     syncStateWithWallet,
     flushDbToStore,
+    reconcilePendingBroadcast,
     updateSnapState,
     requestSnap,
+    setUncertainRecovery,
   ]);
 
   const triggerRescan = useCallback(async () => {
@@ -334,42 +450,81 @@ export function useWebZjsActions(): WebzjsActions {
       return;
     }
 
-    // Check if we're already at chain tip - skip redundant syncs
-    // Allow a small buffer (2 blocks) for network propagation
-    const fullySyncedHeight = fullySyncedRef.current;
-    const chainHeight = chainHeightRef.current ? Number(chainHeightRef.current) : 0;
-    if (fullySyncedHeight && chainHeight && fullySyncedHeight >= chainHeight - 2) {
-      // Already synced to chain tip, just refresh the chain height
-      try {
-        const latestBlock = await state.webWallet.get_latest_block();
-        if (latestBlock && latestBlock !== chainHeightRef.current) {
+    const wallet = state.webWallet;
+
+    // Refresh the chain tip up front so we both display it and decide whether a
+    // sync is needed.
+    let chainTip = chainHeightRef.current ? Number(chainHeightRef.current) : 0;
+    try {
+      const latestBlock = await wallet.get_latest_block();
+      if (latestBlock) {
+        if (latestBlock !== chainHeightRef.current) {
           dispatch({ type: 'set-chain-height', payload: latestBlock });
-          // Only sync if chain has advanced
-          if (fullySyncedHeight < Number(latestBlock)) {
-            dispatch({ type: 'set-sync-in-progress', payload: true });
-            try {
-              await withRetry(() => state.webWallet!.sync(), { label: 'sync', retries: 2, baseDelay: 3000 });
-              await syncStateWithWallet();
-              await flushDbToStore();
-            } finally {
-              dispatch({ type: 'set-sync-in-progress', payload: false });
-            }
-          }
         }
-      } catch (err) {
-        console.error('Error checking chain height:', err);
+        chainTip = Number(latestBlock);
       }
+    } catch (err) {
+      console.error('Error checking chain height:', err);
+      return;
+    }
+
+    // Decide from the LIVE scanned height, not the cached ref: importing a watch-only account
+    // re-queues its birthday range and lowers fully_scanned_height, while the ref still holds the
+    // pre-import value and would wrongly short-circuit the scan. This is a cheap local read.
+    let fullySyncedHeight = fullySyncedRef.current;
+    try {
+      const liveSummary = await wallet.get_wallet_summary();
+      if (liveSummary) fullySyncedHeight = liveSummary.fully_scanned_height;
+    } catch (e) {
+      console.warn('triggerRescan: live summary read failed; using cached height', e);
+    }
+    if (fullySyncedHeight && chainTip && fullySyncedHeight >= chainTip - 2) {
       return;
     }
 
     dispatch({ type: 'set-sync-in-progress', payload: true });
 
+    // Sync in short incremental rounds, persisting + refreshing after each, so one
+    // sync() that can't finish the backlog doesn't discard the interval's progress.
+    const SYNC_ROUND_DELAY = 2000; // ms between rounds to let the proxy recover
+    let consecutiveFailures = 0;
+    const MAX_CONSECUTIVE_FAILURES = 4;
+
     try {
-      await withRetry(() => state.webWallet!.sync(), { label: 'sync', retries: 2, baseDelay: 3000 });
-      await syncStateWithWallet();
-      await flushDbToStore();
-    } catch (err: unknown) {
-      console.warn('Sync failed (will retry next interval):', err);
+      for (let round = 1; round <= MAX_SYNC_ROUNDS; round++) {
+        try {
+          await wallet.sync();
+          consecutiveFailures = 0;
+
+          // Persist + refresh after every round so progress survives a later
+          // failure and the UI advances steadily.
+          await syncStateWithWallet();
+          await flushDbToStore();
+
+          const summary = await wallet.get_wallet_summary();
+          const scannedHeight = summary?.fully_scanned_height ?? 0;
+          const tip = Number(await wallet.get_latest_block());
+          if (scannedHeight >= tip - 2) {
+            break; // caught up
+          }
+
+          if (round < MAX_SYNC_ROUNDS) {
+            await new Promise((r) => setTimeout(r, SYNC_ROUND_DELAY));
+          }
+        } catch (syncErr) {
+          consecutiveFailures++;
+          console.warn(
+            `Sync round ${round} failed (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}); progress is preserved:`,
+            syncErr,
+          );
+          if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+            // Give up for now; the next interval resumes from persisted progress.
+            break;
+          }
+          const backoff = SYNC_ROUND_DELAY * Math.pow(2, consecutiveFailures - 1);
+          await new Promise((r) => setTimeout(r, backoff));
+        }
+      }
     } finally {
       dispatch({ type: 'set-sync-in-progress', payload: false });
     }
@@ -394,14 +549,23 @@ export function useWebZjsActions(): WebzjsActions {
    * If any gRPC call fails, the old wallet remains untouched in state and IndexedDB.
    * This is a user-initiated action for recovering from sync issues.
    */
-  const fullResync = useCallback(async (customBirthday?: number) => {
+  const fullResync = useCallback(async (
+    customBirthday?: number,
+    opts?: {
+      persistBirthday?: boolean;
+      // A viewing key + fingerprint already obtained under one consent this operation. When present,
+      // reuse it instead of calling the consent-gated getViewingKey again, so a migration rebuild does
+      // not prompt the user a second time for the same credentials.
+      credentials?: { viewingKey: string; seedFingerprint: string };
+    },
+  ): Promise<boolean> => {
     if (!installedSnap) {
       dispatch({ type: 'set-error', payload: new Error('Snap not installed') });
-      return;
+      return false;
     }
     if (state.syncInProgress) {
       dispatch({ type: 'set-error', payload: new Error('Sync already in progress') });
-      return;
+      return false;
     }
 
     _fullResyncActive = true;
@@ -413,39 +577,50 @@ export function useWebZjsActions(): WebzjsActions {
         method: 'getSnapStete',
       })) as SnapState | null;
 
-      // Use custom birthday if provided, otherwise fall back to stored value
-      const birthdayBlock = customBirthday ?? (snapState?.webWalletSyncStartBlock
-        ? Number(snapState.webWalletSyncStartBlock)
-        : undefined);
+      // Use custom birthday if provided, otherwise fall back to stored value.
+      // Clamped to >= NU5 so a bad value can't trigger a scan from near genesis.
+      const birthdayBlock = clampBirthdayToNU5(
+        customBirthday ?? (snapState?.webWalletSyncStartBlock
+          ? Number(snapState.webWalletSyncStartBlock)
+          : undefined),
+      );
 
-      // Save the new birthday to snap state if custom one was provided
-      if (customBirthday) {
+      // Save the new birthday to snap state if a custom one was provided, unless the caller opts out
+      // (the migration rebuild scans from a recent switch height but must NOT overwrite the stored
+      // legacy origin, which legacy recovery still needs).
+      if (customBirthday && opts?.persistBirthday !== false) {
         await updateSnapState({ webWalletSyncStartBlock: String(customBirthday) });
       }
 
-      // 2. Get credentials from snap
-      const viewingKey = (await invokeSnap({
-        method: 'getViewingKey',
-      })) as string;
+      // 2. Get credentials from snap (viewing key + account identifier, one consent) — or reuse the
+      // credentials the caller already obtained under a single consent for this same operation.
+      const { viewingKey, seedFingerprint: seedFingerprintHex } =
+        opts?.credentials ??
+        ((await invokeSnap({
+          method: 'getViewingKey',
+        })) as { viewingKey: string; seedFingerprint: string });
+      // NOTE: the wallet identity is committed only AFTER the fresh wallet is synced and persisted
+      // (step 7). During a v1 → v2 migration this call re-derives the v2 key, and flipping the stored
+      // identity before the new wallet exists would strand the old wallet on disk under a new lookup
+      // key. Committing them together keeps reads/writes consistent through the transition.
 
-      const seedFingerprintResult = await invokeSnap({
-        method: 'getSeedFingerprint',
-      });
-
-      const hexString = typeof seedFingerprintResult === 'string'
-        ? seedFingerprintResult
-        : typeof seedFingerprintResult === 'object' && seedFingerprintResult !== null && 'data' in seedFingerprintResult
-          ? Array.from(seedFingerprintResult.data as number[]).map((b: number) => b.toString(16).padStart(2, '0')).join('')
-          : String(seedFingerprintResult);
-
-      const seedFingerprintUint8Array = new Uint8Array(
-        (hexString.match(/.{1,2}/g) || []).map((byte: string) => parseInt(byte, 16)),
+      const seedFingerprint = SeedFingerprint.from_bytes(
+        new Uint8Array(
+          (seedFingerprintHex.match(/.{1,2}/g) || []).map((byte: string) =>
+            parseInt(byte, 16),
+          ),
+        ),
       );
-      const seedFingerprint = SeedFingerprint.from_bytes(seedFingerprintUint8Array);
 
       // 3. Create fresh wallet in LOCAL variable — old wallet stays in React state + IndexedDB
       console.info('Full resync: Creating fresh wallet (old wallet preserved as fallback)');
-      const freshWallet = new WebWallet('main', MAINNET_LIGHTWALLETD_PROXY, 1, 1, null);
+      const freshWallet = new WebWallet(
+        NETWORK,
+        LIGHTWALLETD_PROXY,
+        MIN_CONFIRMATIONS_TRUSTED,
+        MIN_CONFIRMATIONS_UNTRUSTED,
+        null,
+      );
 
       // 4. Re-import the account with retry (makes GetTreeState gRPC call)
       console.info(`Full resync: Re-importing account with birthday ${birthdayBlock}`);
@@ -459,10 +634,12 @@ export function useWebZjsActions(): WebzjsActions {
       //    With many blocks to scan, one sync() call can't finish before the
       //    lightwalletd proxy drops the connection, so we keep calling it.
       console.info('Full resync: Starting sync from birthday');
-      const MAX_SYNC_ROUNDS = 20;
       const SYNC_ROUND_DELAY = 2000; // ms between rounds to let proxy recover
       let consecutiveFailures = 0;
       const MAX_CONSECUTIVE_FAILURES = 4;
+      // Only a confirmed catch-up to the tip counts as success. Exhausting the rounds below the tip,
+      // or a final transient failure, must NOT be reported as a completed resync.
+      let reachedTip = false;
 
       for (let round = 1; round <= MAX_SYNC_ROUNDS; round++) {
         try {
@@ -479,6 +656,7 @@ export function useWebZjsActions(): WebzjsActions {
 
           if (scannedHeight >= chainTip - 2) {
             console.info('Full resync: Fully synced');
+            reachedTip = true;
             break;
           }
 
@@ -498,6 +676,22 @@ export function useWebZjsActions(): WebzjsActions {
           const backoff = SYNC_ROUND_DELAY * Math.pow(2, consecutiveFailures - 1);
           console.debug(`Full resync: backing off ${backoff}ms before retry`);
           await new Promise(r => setTimeout(r, backoff));
+        }
+      }
+
+      // Report completion only after a fresh summary confirms the tip was reached. If the rounds were
+      // exhausted below the tip (or ended on a transient failure), keep the OLD wallet in state and
+      // IndexedDB and return false, so a caller relying on completion (e.g. the migration switch)
+      // retains its recovery state and retries rather than treating a partial sync as done.
+      if (!reachedTip) {
+        const check = await freshWallet.get_wallet_summary();
+        const tip = Number(await freshWallet.get_latest_block());
+        const scanned = check?.fully_scanned_height ?? 0;
+        if (!(tip > 0 && scanned >= tip - 2)) {
+          console.warn(
+            `Full resync: did not reach the tip (scanned ${scanned} / ${tip}); old wallet preserved`,
+          );
+          return false;
         }
       }
 
@@ -522,15 +716,20 @@ export function useWebZjsActions(): WebzjsActions {
         dispatch({ type: 'set-chain-height', payload: chainHeight });
       }
 
-      // 7. Persist — overwrites old data (no need to del() first)
+      // 7. Persist — overwrites old data (no need to del() first), then commit the wallet identity in
+      // the same step so durable records are scoped to the now-persisted wallet, never to an identity
+      // whose wallet isn't on disk yet (see the note at step 2).
       const bytes = await freshWallet.db_to_bytes();
       await set('wallet', bytes);
+      await setWalletIdentity(seedFingerprintHex);
 
       console.info('Full resync: Complete');
+      return true;
     } catch (err: unknown) {
       // FAILURE — old wallet remains in state + IndexedDB, user sees last known balances
       console.error('Full resync failed (old wallet preserved):', err);
       dispatch({ type: 'set-error', payload: String(err) });
+      return false;
     } finally {
       _fullResyncActive = false;
       dispatch({ type: 'set-sync-in-progress', payload: false });
@@ -551,35 +750,63 @@ export function useWebZjsActions(): WebzjsActions {
 
     console.info('Auto-recovery: Attempting to recover wallet from snap credentials');
 
-    // 1. Get credentials from snap (derived from MetaMask seed)
-    const viewingKey = (await invokeSnap({ method: 'getViewingKey' })) as string;
-    const seedFingerprintResult = await invokeSnap({ method: 'getSeedFingerprint' });
+    // 1. Get credentials from snap (viewing key + account identifier, one consent)
+    const { viewingKey, seedFingerprint: seedFingerprintHex } =
+      (await invokeSnap({ method: 'getViewingKey' })) as {
+        viewingKey: string;
+        seedFingerprint: string;
+      };
+    // Scope any durable broadcast record to this wallet's identity.
+    await setWalletIdentity(seedFingerprintHex);
 
-    const seedFingerprintHex = typeof seedFingerprintResult === 'string'
-      ? seedFingerprintResult
-      : typeof seedFingerprintResult === 'object' && seedFingerprintResult !== null && 'data' in seedFingerprintResult
-        ? Array.from(seedFingerprintResult.data as number[]).map((b: number) => b.toString(16).padStart(2, '0')).join('')
-        : String(seedFingerprintResult);
+    const seedFingerprint = SeedFingerprint.from_bytes(
+      new Uint8Array(
+        (seedFingerprintHex.match(/.{1,2}/g) || []).map((byte: string) =>
+          parseInt(byte, 16),
+        ),
+      ),
+    );
 
-    const seedFingerprint = SeedFingerprint.from_bytes(new Uint8Array(
-      (seedFingerprintHex.match(/.{1,2}/g) || []).map((byte: string) => parseInt(byte, 16)),
-    ));
-
-    // 2. Get birthday from snap state, or use latest block as fallback
+    // 2. Resolve the birthday from the EARLIEST trustworthy saved value, so a pre-upgrade deposit
+    // isn't skipped: Snap state and the IndexedDB mirror can each survive when the other is lost
+    // (snap reinstall vs. cleared site data), so take the minimum of whichever are present. With
+    // neither present, this is a RECOVERY path (the Snap is installed and this account's data was
+    // lost), so scan conservatively from NU5 when there is any sign of a prior wallet — only a
+    // wallet with no history at all falls back to the latest block.
     const snapState = (await invokeSnap({ method: 'getSnapStete' })) as SnapState | null;
+    const fromSnap = Number(snapState?.webWalletSyncStartBlock);
+    const fromIdb = Number(await get('birthdayBlock'));
+    // Reaching recovery with a stored wallet blob still present means that blob could not be loaded
+    // (an incompatible/old-format database) — itself evidence of prior use, so don't treat the wallet
+    // as new and start from the tip.
+    const hadStoredWallet = (await get('wallet')) != null;
+    const snapBirthday =
+      Number.isFinite(fromSnap) && fromSnap > 0 ? fromSnap : undefined;
+    const idbBirthday =
+      Number.isFinite(fromIdb) && fromIdb > 0 ? fromIdb : undefined;
+    const hasPriorActivity =
+      snapState?.lastKnownBalance != null ||
+      snapState?.derivationVersion === 2 ||
+      hadStoredWallet;
+    const birthdayBlock: number = resolveRebuildBirthday({
+      snapBirthday,
+      idbBirthday,
+      hasPriorActivity,
+      latestBlock: Number(await state.webWallet.get_latest_block()),
+    });
 
-    let birthdayBlock = snapState?.webWalletSyncStartBlock
-      ? Number(snapState.webWalletSyncStartBlock)
-      : undefined;
+    // No prior-use signal AND no saved birthday means we started at the tip but cannot tell a genuinely
+    // new wallet from a returning one whose local data was wiped. Flag it (persisted, so it survives a
+    // reload) so the UI can offer a conservative full-history rescan rather than assuming it is new.
+    await setUncertainRecovery(
+      !hasPriorActivity &&
+        snapBirthday === undefined &&
+        idbBirthday === undefined,
+    );
 
-    if (!birthdayBlock) {
-      console.info('Auto-recovery: No stored birthday, using latest block');
-      const latestBlock = await state.webWallet.get_latest_block();
-      birthdayBlock = Number(latestBlock);
-
-      // Store for future (read-merge-write preserves lastKnownBalance)
-      await updateSnapState({ webWalletSyncStartBlock: String(birthdayBlock) });
-    }
+    // Persist the resolved birthday back to both stores so the other side is repopulated.
+    await updateSnapState({ webWalletSyncStartBlock: String(birthdayBlock) });
+    await set('birthdayBlock', String(birthdayBlock)).catch(() => undefined);
 
     // 3. Create account with recovered credentials
     const accountId = await state.webWallet.create_account_ufvk(
@@ -597,15 +824,34 @@ export function useWebZjsActions(): WebzjsActions {
     await flushDbToStore();
 
     console.info('Auto-recovery: Wallet recovered successfully');
-  }, [state.webWallet, invokeSnap, dispatch, syncStateWithWallet, flushDbToStore, updateSnapState]);
+  }, [state.webWallet, invokeSnap, dispatch, syncStateWithWallet, flushDbToStore, updateSnapState, setUncertainRecovery]);
+
+  // Rebuild from NU5 (the earliest block shielded funds can exist) and persist that birthday, so a
+  // returning wallet that was indistinguishable from a new one recovers its full history. Clears the
+  // uncertain-recovery flag once the rebuild succeeds.
+  const conservativeRescan = useCallback(async () => {
+    const ok = await fullResync(NU5_ACTIVATION, { persistBirthday: true });
+    if (ok) await setUncertainRecovery(false);
+  }, [fullResync, setUncertainRecovery]);
+
+  // Re-hydrate the ambiguous-recovery offer from durable storage after a reload, where the wallet is
+  // loaded from stored bytes without re-running connect/recover. Call once the wallet is ready.
+  const rehydrateUncertainRecovery = useCallback(async () => {
+    if (await getUncertainRecoveryFlag())
+      dispatch({ type: 'set-uncertain-recovery', payload: true });
+  }, [dispatch]);
 
   return {
     getAccountData,
     triggerRescan,
     flushDbToStore,
+    flushDbToStoreOrThrow,
+    reconcilePendingBroadcast,
     syncStateWithWallet,
     connectWebZjsSnap,
     fullResync,
     recoverWallet,
+    conservativeRescan,
+    rehydrateUncertainRecovery,
   };
 }

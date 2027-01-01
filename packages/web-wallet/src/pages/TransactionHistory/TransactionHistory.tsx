@@ -1,4 +1,3 @@
-import React from 'react';
 import TransactionHistoryComponent from '../../components/TransactionHistory/TransactionHistory';
 
 function TransactionHistoryPage() {

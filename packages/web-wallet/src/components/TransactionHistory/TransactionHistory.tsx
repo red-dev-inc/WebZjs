@@ -1,4 +1,3 @@
-import React from 'react';
 import { useTransactionHistory } from '../../hooks/useTransactionHistory';
 import { zatsToZec } from '../../utils';
 import type { TransactionHistoryEntry, TransactionType, TransactionStatus } from '../../types/transaction';

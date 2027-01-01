@@ -17,7 +17,7 @@ jobs:
     - name: install wasm-pack
       uses: jetli/wasm-pack-action@v0.4.0
       with:
-        version: latest
+        version: v0.14.0
 
     - name: build pkg
       run: just build
@@ -35,6 +35,8 @@ jobs:
       working-directory: ./packages/e2e-tests/
       run: yarn playwright install --with-deps
 
+    # Non-blocking for now: the browser matrix (wasm threads on webkit) can flake and
+    # some specs are still thin. Runs and reports without failing the whole workflow.
     - name: Run Playwright tests
-      if: false  # Skip e2e test
+      continue-on-error: true
       run: yarn run test:e2e

@@ -13,6 +13,8 @@ function TransferBalance(): React.JSX.Element {
     formData,
     pcztTransferStatus,
     lastError,
+    broadcastTxid,
+    rebroadcastPendingTx,
     nextStep,
     handleChange,
     resetForm,
@@ -60,6 +62,8 @@ function TransferBalance(): React.JSX.Element {
           pcztTransferStatus={pcztTransferStatus}
           resetForm={resetForm}
           errorMessage={lastError}
+          broadcastTxid={broadcastTxid}
+          onRebroadcast={rebroadcastPendingTx}
         />)}
     </div>
   );

@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
-import React from 'react';
 import { TransferInput } from './TransferInput';
+
+// The component reads spendableBalance to run its fee-aware balance check; give it
+// plenty so a valid amount passes validation instead of tripping the balance guard.
+vi.mock('../../hooks/useBalance', () => ({
+  default: () => ({ spendableBalance: 100_000_000_000 }),
+}));
 
 describe('TransferInput', () => {
   const mockNextStep = vi.fn();
@@ -53,7 +58,7 @@ describe('TransferInput', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
 
-    expect(screen.getByText('Please enter an valid amount to transfer')).toBeInTheDocument();
+    expect(screen.getByText('Amount is required')).toBeInTheDocument();
     expect(mockNextStep).not.toHaveBeenCalled();
   });
 
@@ -67,7 +72,7 @@ describe('TransferInput', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
 
-    expect(screen.getByText('Please enter an valid amount to transfer')).toBeInTheDocument();
+    expect(screen.getByText('Please enter a valid number')).toBeInTheDocument();
     expect(mockNextStep).not.toHaveBeenCalled();
   });
 
@@ -81,7 +86,7 @@ describe('TransferInput', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
 
-    expect(screen.getByText('Please enter an valid amount to transfer')).toBeInTheDocument();
+    expect(screen.getByText('Amount must be greater than 0')).toBeInTheDocument();
     expect(mockNextStep).not.toHaveBeenCalled();
   });
 
@@ -95,7 +100,7 @@ describe('TransferInput', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
 
-    expect(screen.getByText('Please enter an valid amount to transfer')).toBeInTheDocument();
+    expect(screen.getByText('Amount must be greater than 0')).toBeInTheDocument();
     expect(mockNextStep).not.toHaveBeenCalled();
   });
 
@@ -127,7 +132,7 @@ describe('TransferInput', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
 
     expect(screen.getByText('Please enter a valid address')).toBeInTheDocument();
-    expect(screen.getByText('Please enter an valid amount to transfer')).toBeInTheDocument();
+    expect(screen.getByText('Amount is required')).toBeInTheDocument();
     expect(mockNextStep).not.toHaveBeenCalled();
   });
 

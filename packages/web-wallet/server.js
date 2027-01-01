@@ -35,6 +35,11 @@ async function run() {
   app.use((req, res, next) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+    // Clickjacking/sniffing/referrer hardening. `frame-ancestors` can only be a header, not a
+    // CSP <meta>, so it lives here. Production nginx must send these too (see scripts/inject-csp.js).
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
     next();
   });
 

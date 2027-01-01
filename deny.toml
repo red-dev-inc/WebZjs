@@ -1,0 +1,54 @@
+# cargo-deny advisory policy (run via `cargo deny check advisories`).
+#
+# A new security advisory against any dependency fails CI. The entries below are
+# the known backlog, each triaged as non-material for the shipped wasm artifacts
+# (the Snap signer and the web wallet). Re-triage during routine maintenance, and
+# remove an entry once its crate reaches a fixed release. `yanked = "warn"` keeps
+# a transitively-yanked crate (spin 0.9.8) from failing CI; resolve it with
+# `cargo update` during maintenance.
+
+[advisories]
+version = 2
+yanked = "warn"
+ignore = [
+    # --- Vulnerabilities absent from the production wasm build ---
+    # The native tonic TLS stack (rustls / h2 / webpki) is not compiled into the
+    # wasm artifact; the shipped transport is tonic-web-wasm-client (browser fetch).
+    "RUSTSEC-2026-0258", # h2: unbounded empty DATA frames
+    "RUSTSEC-2026-0285", # rustls: handshake messages accepted across encryption levels
+    "RUSTSEC-2026-0346", # rustls: Debug impls expose TLS secrets
+    "RUSTSEC-2026-0348", # rustls: brotli cert decompression allocates up to 1 GiB
+    "RUSTSEC-2026-0349", # rustls: unauthenticated ServerHello downgrade
+    "RUSTSEC-2026-0049", # rustls-webpki: CRL distribution-point matching
+    "RUSTSEC-2026-0098", # rustls-webpki: URI-name constraints accepted
+    "RUSTSEC-2026-0099", # rustls-webpki: wildcard-name constraints accepted
+    "RUSTSEC-2026-0104", # rustls-webpki: panic parsing a CRL
+    "RUSTSEC-2026-0382", # rustls-webpki: distrusted intermediates accepted
+    "RUSTSEC-2026-0381", # webpki-roots: distrusted emSign intermediates
+    # libsqlite3-sys via the optional native zcash_client_sqlite backend (rusqlite). The shipped
+    # wasm artifacts use zcash_client_memory, not SQLite, so libsqlite3-sys is not in the production
+    # build at all; the attack also needs a local victim to open a crafted db/-wal file pair.
+    "RUSTSEC-2026-0459", # libsqlite3-sys: SQLite <3.54.0 returns uninitialized page-cache memory
+    # serde_json is a dev-dependency only; absent from the production artifact.
+    "RUSTSEC-2026-0649", # serde_json: RawValue from a map skips validation
+    "RUSTSEC-2026-0650", # serde_json: parsing Value can overflow the stack
+    "RUSTSEC-2026-0659", # serde_json: non-UTF-8 error message for a bool map key
+
+    # --- Present in the wasm build, triaged non-material ---
+    # bytes via prost gRPC decode; the overflow needs a crafted response from the
+    # user-configured lightwalletd. Update bytes once a fixed release is in-tree.
+    "RUSTSEC-2026-0007", # bytes: integer overflow in BytesMut::reserve
+    # time via the wallet / client-backend; the stack-exhaustion parse path is not
+    # fed untrusted deeply-nested input, and the impact is a crash, not key/fund loss.
+    "RUSTSEC-2026-0009", # time: denial of service via stack exhaustion
+    # crossbeam-epoch via rayon; only triggered by Debug-formatting an invalid
+    # internal pointer, a path the wallet never invokes.
+    "RUSTSEC-2026-0204", # crossbeam-epoch: invalid pointer deref in Debug impl
+    # ctutils via bip32 key derivation; a timing side-channel needing a co-resident
+    # high-resolution timer, which browsers clamp. Monitor for a fixed release.
+    "RUSTSEC-2026-0385", # ctutils: non-constant-time mask generation / u128 compare
+    # rand unsound only when a custom global logger re-enters rand::rng(); not our case.
+    "RUSTSEC-2026-0097", # rand: unsound with a custom logger
+    # tokio AsyncFd is a unix-only API, not present in the wasm build.
+    "RUSTSEC-2026-0386", # tokio: AsyncFd constructors violate I/O safety
+]
